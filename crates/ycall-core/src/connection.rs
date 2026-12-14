@@ -6,8 +6,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
-    path::{Path, PathBuf},
+    collections::HashSet,
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-pub(crate) struct Options {
+pub struct Options {
     pub(crate) address: String,
     pub(crate) nickname: String,
     pub(crate) password: String,
@@ -38,19 +38,19 @@ impl Drop for Options {
     }
 }
 #[derive(Clone)]
-pub(crate) struct Status {
-    pub(crate) revision: u64,
-    pub(crate) phase: String,
-    pub(crate) message: String,
-    pub(crate) uid: String,
-    pub(crate) password_required: bool,
-    pub(crate) channel_password_required: bool,
-    pub(crate) snapshot: Value,
-    pub(crate) messages: Arc<std::collections::VecDeque<Value>>,
-    pub(crate) chat_reply: Option<(u64, bool)>,
+pub struct Status {
+    pub revision: u64,
+    pub phase: String,
+    pub message: String,
+    pub uid: String,
+    pub password_required: bool,
+    pub channel_password_required: bool,
+    pub snapshot: Value,
+    pub messages: Arc<std::collections::VecDeque<Value>>,
+    pub chat_reply: Option<(u64, bool)>,
 }
 impl Status {
-    pub(crate) fn channel_id(&self) -> &str {
+    pub fn channel_id(&self) -> &str {
         self.snapshot["members"]
             .as_array()
             .into_iter()
@@ -85,7 +85,7 @@ fn edit(state: &Mutex<Status>, action: impl FnOnce(&mut Status)) {
     action(&mut status);
     status.revision += 1;
 }
-pub(crate) fn origin(address: &str) -> Result<String, String> {
+pub fn origin(address: &str) -> Result<String, String> {
     let url = url::Url::parse(address).map_err(|_| "请输入完整 HTTP/HTTPS 服务器地址")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
@@ -166,42 +166,6 @@ async fn receive(socket: &mut Socket) -> Result<Value, String> {
         }
     }
 }
-fn pin(directory: &Path, address: &str, server: &str, save: bool) -> Result<(), String> {
-    let path = directory.join("server-pins.json");
-    let mut pins: BTreeMap<String, String> = match std::fs::File::open(&path) {
-        Ok(file) => {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            file.take(65537)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-            if bytes.len() > 65536 {
-                return Err("服务器身份记录过大".into());
-            }
-            serde_json::from_slice(&bytes).map_err(|_| "服务器身份记录损坏，原文件已保留")?
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(e.to_string()),
-    };
-    if pins.get(address).is_some_and(|known| known != server) {
-        return Err("服务器身份已改变，请核对地址和服务器后再连接".into());
-    }
-    if save && !pins.contains_key(address) {
-        if pins.len() >= 100 {
-            return Err("服务器身份记录已满".into());
-        }
-        pins.insert(address.into(), server.into());
-        let temporary = directory.join("server-pins.pending");
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
-        file.write_all(&serde_json::to_vec(&pins).map_err(|e| e.to_string())?)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        drop(file);
-        crate::replace(&temporary, &path)?;
-    }
-    Ok(())
-}
 async fn run(
     directory: PathBuf,
     mut options: Options,
@@ -236,7 +200,7 @@ async fn run(
         {
             return Err("服务器协议不兼容".into());
         }
-        pin(&directory, &address, &server, false)?;
+        crate::pins::pin(&directory, &address, &server, false)?;
         let password_required = challenge["password_required"]
             .as_bool()
             .ok_or("服务器密码状态无效")?;
@@ -264,7 +228,7 @@ async fn run(
             return Err("服务器身份验证响应无效".into());
         }
         validate_snapshot(&welcome["snapshot"], &identity.uid)?;
-        pin(&directory, &address, &server, true)?;
+        crate::pins::pin(&directory, &address, &server, true)?;
         edit(&state, |s| {
             s.phase = "connected".into();
             s.message = "已连接服务器".into();
@@ -288,15 +252,14 @@ async fn run(
         json!({"type":"controls","request":counter.to_string(),"send":false,"receive":false}),
     )
     .await?;
-    if !options.default_channel.is_empty() {
-        if let Some(channel) = snapshot["channels"]
+    if !options.default_channel.is_empty()
+        && let Some(channel) = snapshot["channels"]
             .as_array()
             .and_then(|all| all.iter().find(|c| c["name"] == options.default_channel))
-        {
-            counter += 1;
-            pending.insert(counter.to_string());
-            send(&mut socket, json!({"type":"join","request":counter.to_string(),"channel":channel["id"],"password":options.channel_password})).await?;
-        }
+    {
+        counter += 1;
+        pending.insert(counter.to_string());
+        send(&mut socket, json!({"type":"join","request":counter.to_string(),"channel":channel["id"],"password":options.channel_password})).await?;
     }
     options.channel_password.zeroize();
     let mut ping = tokio::time::interval_at(
@@ -403,7 +366,7 @@ async fn run(
 }
 
 impl Connection {
-    pub(crate) fn start(directory: PathBuf, options: Options) -> Result<Self, String> {
+    pub fn start(directory: PathBuf, options: Options) -> Result<Self, String> {
         origin(&options.address)?;
         if options.nickname.trim().is_empty() || options.nickname.chars().count() > 64 {
             return Err("请输入有效昵称".into());
@@ -431,12 +394,12 @@ impl Connection {
         })
     }
 
-    pub(crate) fn status_since(&self, revision: u64) -> Option<Status> {
+    pub fn status_since(&self, revision: u64) -> Option<Status> {
         let status = self.state.lock().unwrap_or_else(|error| error.into_inner());
         (status.revision != revision).then(|| status.clone())
     }
 
-    pub(crate) fn send(&self, command: Value) -> Result<(), String> {
+    pub fn send(&self, command: Value) -> Result<(), String> {
         self.commands
             .try_send(command)
             .map_err(|error| match error {

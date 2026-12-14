@@ -1,20 +1,9 @@
-mod connection;
-mod identity;
-
-use base64::{Engine, engine::general_purpose::STANDARD};
-use connection::{Connection, Options, Status};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::gpui::*;
 use gpui_kit::prelude::FluentBuilder;
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
-
-fn replace(temporary: &Path, path: &Path) -> Result<(), String> {
-    std::fs::rename(temporary, path).map_err(|err| err.to_string())
-}
+use std::{path::PathBuf, time::Duration};
+use ycall_core::{Connection, Status};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
@@ -34,20 +23,7 @@ struct Desktop {
 
 impl Desktop {
     fn new(directory: PathBuf) -> Self {
-        let (bookmarks, notice) = match std::fs::read(directory.join("settings.json")) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(settings) => (
-                    settings["bookmarks"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default(),
-                    String::new(),
-                ),
-                Err(err) => (vec![], format!("无法读取书签：{err}")),
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (vec![], String::new()),
-            Err(err) => (vec![], format!("无法读取书签：{err}")),
-        };
+        let (bookmarks, notice) = ycall_core::load_bookmarks(&directory);
         Self {
             directory,
             bookmarks,
@@ -75,21 +51,17 @@ impl Desktop {
         let [name, address, nickname, password, channel, channel_password] =
             fields.each_ref().map(|field| field.read(cx).value());
         let result = (|| {
-            connection::origin(address.trim())?;
+            ycall_core::origin(address.trim())?;
             if name.trim().is_empty() || nickname.trim().is_empty() {
                 return Err("请输入书签名称和昵称".into());
             }
             let credentials = if password.is_empty() && channel_password.is_empty() {
                 String::new()
             } else {
-                let bytes = zeroize::Zeroizing::new(
-                    serde_json::to_vec(&[&*password, &*channel_password])
-                        .map_err(|err| err.to_string())?,
-                );
-                STANDARD.encode(identity::protect(&bytes, true)?)
+                ycall_core::credentials(&password, &channel_password)?
             };
-            let bookmark = json!({"id":format!("{:032x}", rand::random::<u128>()),"name":name.trim(),"address":address.trim(),"nickname":nickname.trim(),"default_channel":channel.trim(),"credentials":credentials});
-            save_bookmark(&self.directory, bookmark)
+            let bookmark = json!({"id":ycall_core::bookmark_id(),"name":name.trim(),"address":address.trim(),"nickname":nickname.trim(),"default_channel":channel.trim(),"credentials":credentials});
+            ycall_core::save_bookmark(&self.directory, bookmark)
         })();
         match result {
             Ok(bookmarks) => {
@@ -102,7 +74,7 @@ impl Desktop {
     }
 
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
-        let result = bookmark_options(&self.bookmarks[index])
+        let result = ycall_core::bookmark_options(&self.bookmarks[index])
             .and_then(|options| Connection::start(self.directory.clone(), options));
         match result {
             Ok(connection) => {
@@ -248,50 +220,6 @@ impl Desktop {
                     .child(send),
             )
     }
-}
-
-fn save_bookmark(directory: &Path, bookmark: Value) -> Result<Vec<Value>, String> {
-    let path = directory.join("settings.json");
-    let mut settings: Value = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| err.to_string())?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(err) => return Err(err.to_string()),
-    };
-    let settings_map = settings.as_object_mut().ok_or("客户端设置格式无效")?;
-    let bookmarks = settings_map.entry("bookmarks").or_insert_with(|| json!([]));
-    let bookmarks = bookmarks.as_array_mut().ok_or("书签设置格式无效")?;
-    bookmarks.push(bookmark);
-    let bookmarks = bookmarks.clone();
-    std::fs::create_dir_all(directory).map_err(|err| err.to_string())?;
-    let temporary = directory.join(format!("settings-{:032x}.tmp", rand::random::<u128>()));
-    let bytes = serde_json::to_vec(&settings).map_err(|err| err.to_string())?;
-    std::fs::write(&temporary, bytes).map_err(|err| err.to_string())?;
-    if let Err(error) = replace(&temporary, &path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(bookmarks)
-}
-
-fn bookmark_options(bookmark: &Value) -> Result<Options, String> {
-    let credentials = field(bookmark, "credentials");
-    let passwords: [String; 2] = if credentials.is_empty() {
-        Default::default()
-    } else {
-        let encrypted = STANDARD
-            .decode(credentials)
-            .map_err(|_| "书签密码格式无效")?;
-        let plaintext = zeroize::Zeroizing::new(identity::protect(&encrypted, false)?);
-        serde_json::from_slice(&plaintext).map_err(|_| "书签密码格式无效")?
-    };
-    let [password, channel_password] = passwords;
-    Ok(Options {
-        address: field(bookmark, "address").into(),
-        nickname: field(bookmark, "nickname").into(),
-        default_channel: field(bookmark, "default_channel").into(),
-        password,
-        channel_password,
-    })
 }
 
 fn panel() -> Div {
@@ -547,8 +475,7 @@ impl Render for Desktop {
 
 fn main() {
     let directory = std::env::args_os()
-        .skip(1)
-        .next()
+        .nth(1)
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("Ycall/Desktop"))
