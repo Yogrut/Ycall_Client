@@ -53,7 +53,7 @@ impl Desktop {
             let credentials = if password.is_empty() && channel_password.is_empty() {
                 String::new()
             } else {
-                ycall_core::credentials(&password, &channel_password)?
+                ycall_core::credentials(ycall_core::platform(), &password, &channel_password)?
             };
             let bookmark = Bookmark {
                 id: ycall_core::bookmark_id(),
@@ -76,7 +76,7 @@ impl Desktop {
     }
 
     fn connect(&mut self, index: usize, cx: &mut Context<Self>) {
-        let result = ycall_core::bookmark_options(&self.bookmarks[index])
+        let result = ycall_core::bookmark_options(&self.bookmarks[index], ycall_core::platform())
             .and_then(|options| Connection::start(self.directory.clone(), options));
         match result {
             Ok(connection) => {

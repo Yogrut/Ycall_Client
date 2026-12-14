@@ -181,7 +181,7 @@ async fn run(
     mut commands: mpsc::Receiver<Value>,
 ) -> Result<(), String> {
     let address = origin(&options.address)?;
-    let identity = Identity::load(&directory)?;
+    let identity = Identity::load(&directory, crate::protection::platform())?;
     edit(&state, |s| s.uid = identity.uid.clone());
     let endpoint = format!("{}/api/ycall/ws", address.replacen("http", "ws", 1));
     let config = WebSocketConfig::default()

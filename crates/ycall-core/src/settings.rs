@@ -1,6 +1,6 @@
 //! Local settings and bookmarks. `settings.json` keeps the `bookmarks` array and
 //! every unknown top-level key; the file format and path are frozen.
-use crate::{Options, fs, identity};
+use crate::{Options, fs, protection::KeyProtection};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,11 +40,15 @@ pub fn bookmark_id() -> String {
 }
 
 /// Encrypt the two optional passwords exactly as before: base64(DPAPI(JSON([p, c]))).
-pub fn credentials(password: &str, channel_password: &str) -> Result<String, String> {
+pub fn credentials(
+    protection: &dyn KeyProtection,
+    password: &str,
+    channel_password: &str,
+) -> Result<String, String> {
     let bytes = Zeroizing::new(
         serde_json::to_vec(&[password, channel_password]).map_err(|err| err.to_string())?,
     );
-    Ok(STANDARD.encode(identity::protect(&bytes, true)?))
+    Ok(STANDARD.encode(protection.seal(&bytes)?))
 }
 
 pub fn load_bookmarks(directory: &Path) -> (Vec<Bookmark>, String) {
@@ -101,14 +105,17 @@ pub fn save_bookmark(directory: &Path, bookmark: Bookmark) -> Result<Vec<Bookmar
     Ok(saved)
 }
 
-pub fn bookmark_options(bookmark: &Bookmark) -> Result<Options, String> {
+pub fn bookmark_options(
+    bookmark: &Bookmark,
+    protection: &dyn KeyProtection,
+) -> Result<Options, String> {
     let passwords: [String; 2] = if bookmark.credentials.is_empty() {
         Default::default()
     } else {
         let encrypted = STANDARD
             .decode(&bookmark.credentials)
             .map_err(|_| "书签密码格式无效")?;
-        let plaintext = Zeroizing::new(identity::protect(&encrypted, false)?);
+        let plaintext = Zeroizing::new(protection.open(&encrypted)?);
         serde_json::from_slice(&plaintext).map_err(|_| "书签密码格式无效")?
     };
     let [password, channel_password] = passwords;
@@ -148,6 +155,28 @@ mod tests {
         assert_eq!(loaded[0].name, "Good");
         assert!(notice.contains("2"));
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credentials_seal_open_roundtrip_and_outer_shape() {
+        use crate::protection::platform;
+        let protection = platform();
+        let encrypted = credentials(protection, "pw-one", "pw-two").unwrap();
+        let raw = STANDARD.decode(&encrypted).unwrap();
+        assert!(!raw.windows(6).any(|window| window == b"pw-one"));
+        let text = protection.open(&raw).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<[String; 2]>(&text).unwrap(),
+            ["pw-one", "pw-two"]
+        );
+        let bookmark = Bookmark {
+            credentials: encrypted,
+            ..Default::default()
+        };
+        let options = bookmark_options(&bookmark, protection).unwrap();
+        assert_eq!(options.password, "pw-one");
+        assert_eq!(options.channel_password, "pw-two");
     }
 
     #[test]

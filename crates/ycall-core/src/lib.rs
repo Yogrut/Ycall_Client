@@ -6,6 +6,7 @@ mod fs;
 pub mod identity;
 pub mod models;
 mod pins;
+pub mod protection;
 pub mod settings;
 
 pub use command::Command;
@@ -15,6 +16,7 @@ pub use models::{
     Access, Channel, ChannelAccess, ChannelKind, Member, Permissions, ServerInfo, Snapshot,
     TextMessage,
 };
+pub use protection::{KeyProtection, platform};
 pub use settings::{
     Bookmark, bookmark_id, bookmark_options, credentials, load_bookmarks, save_bookmark,
 };
