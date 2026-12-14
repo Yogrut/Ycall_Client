@@ -1,7 +1,9 @@
 //! Owns one Server control session, separate from the not-yet-implemented native
 //! media transport. One async I/O thread owns the socket; UI only queues bounded
 //! commands and reads a versioned projection. No Server/ID business code is linked.
+use crate::command::Command;
 use crate::identity::Identity;
+use crate::models::{Snapshot, TextMessage};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -45,19 +47,21 @@ pub struct Status {
     pub uid: String,
     pub password_required: bool,
     pub channel_password_required: bool,
-    pub snapshot: Value,
-    pub messages: Arc<std::collections::VecDeque<Value>>,
+    pub snapshot: Option<Snapshot>,
+    pub messages: Arc<std::collections::VecDeque<TextMessage>>,
     pub chat_reply: Option<(u64, bool)>,
 }
 impl Status {
     pub fn channel_id(&self) -> &str {
-        self.snapshot["members"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|member| member["uid"] == self.uid)
-            .and_then(|member| member["channel"].as_str())
-            .unwrap_or_default()
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .members
+                    .iter()
+                    .find(|member| member.uid == self.uid)
+            })
+            .map_or("", |member| member.channel.as_str())
     }
 }
 impl Default for Status {
@@ -69,7 +73,7 @@ impl Default for Status {
             uid: String::new(),
             password_required: false,
             channel_password_required: false,
-            snapshot: Value::Null,
+            snapshot: None,
             messages: Arc::default(),
             chat_reply: None,
         }
@@ -140,6 +144,10 @@ fn validate_snapshot(value: &Value, uid: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+fn parse_snapshot(value: &Value, uid: &str) -> Result<Snapshot, String> {
+    validate_snapshot(value, uid)?;
+    serde_json::from_value(value.clone()).map_err(|_| "服务器频道数据无效".into())
 }
 async fn send(socket: &mut Socket, command: Value) -> Result<(), String> {
     timeout(
@@ -227,15 +235,15 @@ async fn run(
         {
             return Err("服务器身份验证响应无效".into());
         }
-        validate_snapshot(&welcome["snapshot"], &identity.uid)?;
+        let snapshot = parse_snapshot(&welcome["snapshot"], &identity.uid)?;
         crate::pins::pin(&directory, &address, &server, true)?;
         edit(&state, |s| {
             s.phase = "connected".into();
             s.message = "已连接服务器".into();
-            s.snapshot = welcome["snapshot"].clone();
+            s.snapshot = Some(snapshot.clone());
             s.uid = identity.uid.clone();
         });
-        Ok::<Value, String>(welcome["snapshot"].clone())
+        Ok::<Snapshot, String>(snapshot)
     };
     let snapshot = timeout(Duration::from_secs(12), handshake)
         .await
@@ -253,13 +261,14 @@ async fn run(
     )
     .await?;
     if !options.default_channel.is_empty()
-        && let Some(channel) = snapshot["channels"]
-            .as_array()
-            .and_then(|all| all.iter().find(|c| c["name"] == options.default_channel))
+        && let Some(channel) = snapshot
+            .channels
+            .iter()
+            .find(|channel| channel.name == options.default_channel)
     {
         counter += 1;
         pending.insert(counter.to_string());
-        send(&mut socket, json!({"type":"join","request":counter.to_string(),"channel":channel["id"],"password":options.channel_password})).await?;
+        send(&mut socket, json!({"type":"join","request":counter.to_string(),"channel":channel.id,"password":options.channel_password})).await?;
     }
     options.channel_password.zeroize();
     let mut ping = tokio::time::interval_at(
@@ -279,28 +288,29 @@ async fn run(
                 let event = event?;
                 match event["type"].as_str() {
                     Some("snapshot") => {
-                        validate_snapshot(&event["snapshot"], &identity.uid)?;
+                        let next = parse_snapshot(&event["snapshot"], &identity.uid)?;
                         edit(&state, |s| {
                             let previous_channel = s.channel_id().to_owned();
-                            s.snapshot = event["snapshot"].clone();
+                            s.snapshot = Some(next);
                             if previous_channel != s.channel_id() {
                                 s.messages = Arc::default();
                             }
                         });
                     }
-                    Some("text") => edit(&state, |s| {
-                        if event["channel"].as_str() == Some(s.channel_id())
-                            && !s.channel_id().is_empty()
-                            && event["text"].is_string()
-                        {
-                            const MESSAGE_LIMIT: usize = 200;
-                            let messages = Arc::make_mut(&mut s.messages);
-                            if messages.len() == MESSAGE_LIMIT {
-                                messages.pop_front();
-                            }
-                            messages.push_back(event);
+                    Some("text") => {
+                        if let Ok(message) = serde_json::from_value::<TextMessage>(event.clone()) {
+                            edit(&state, |s| {
+                                if message.channel == s.channel_id() && !s.channel_id().is_empty() {
+                                    const MESSAGE_LIMIT: usize = 200;
+                                    let messages = Arc::make_mut(&mut s.messages);
+                                    if messages.len() == MESSAGE_LIMIT {
+                                        messages.pop_front();
+                                    }
+                                    messages.push_back(message);
+                                }
+                            });
                         }
-                    }),
+                    }
                     Some("end") => return Err(event["message"].as_str().unwrap_or("服务器已断开").into()),
                     Some("result") => {
                         let id = event["request"].as_str().ok_or("请求响应无效")?;
@@ -382,7 +392,7 @@ impl Connection {
                 let result = run_worker(directory, options, &worker_state, stop, receiver);
                 edit(&worker_state, |status| {
                     status.phase = "disconnected".into();
-                    status.snapshot = Value::Null;
+                    status.snapshot = None;
                     status.message = result.err().unwrap_or_else(|| "已断开服务器".into());
                 });
             })
@@ -399,9 +409,9 @@ impl Connection {
         (status.revision != revision).then(|| status.clone())
     }
 
-    pub fn send(&self, command: Value) -> Result<(), String> {
+    pub fn send(&self, command: Command) -> Result<(), String> {
         self.commands
-            .try_send(command)
+            .try_send(command.to_json())
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => "请求队列已满".into(),
                 mpsc::error::TrySendError::Closed(_) => "服务器已断开".into(),
@@ -437,4 +447,147 @@ fn run_worker(
     // An OS DNS lookup can outlive cancellation. Bound shutdown on the worker.
     runtime.shutdown_timeout(Duration::from_millis(100));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ChannelKind;
+    use serde_json::json;
+
+    fn uid() -> String {
+        "a".repeat(43)
+    }
+
+    fn valid_snapshot() -> Value {
+        json!({
+            "access": {"admin": true, "server": ["Speak"], "channels": []},
+            "server": {"name": "Test", "welcome": "hi", "max_members": 20},
+            "channels": [
+                {"id": "voice", "name": "Voice", "kind": "voice", "description": "extra"},
+                {"id": "text", "name": "Text", "kind": "text"}
+            ],
+            "members": [
+                {
+                    "uid": uid(),
+                    "nickname": "me",
+                    "channel": "text",
+                    "slot": 4,
+                    "admin": true,
+                    "priority": true,
+                    "input_muted": true,
+                    "output_muted": false,
+                    "permissions": {"speak": true, "text": true},
+                    "unknown_field": 1
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn snapshot_parses_typed_fields_and_ignores_extra_fields() {
+        let snapshot = parse_snapshot(&valid_snapshot(), &uid()).unwrap();
+        assert_eq!(snapshot.channels[1].kind, ChannelKind::Text);
+        assert_eq!(snapshot.server.as_ref().unwrap().name, "Test");
+        let member = &snapshot.members[0];
+        assert_eq!(member.slot, 4);
+        assert!(member.admin);
+        assert!(member.priority);
+        assert!(member.input_muted);
+        assert!(!member.output_muted);
+        assert!(member.permissions.speak);
+        assert!(member.permissions.text);
+        assert!(!member.permissions.upload);
+    }
+
+    #[test]
+    fn validate_snapshot_keeps_the_original_rules_and_messages() {
+        let uid = uid();
+        assert!(validate_snapshot(&valid_snapshot(), &uid).is_ok());
+
+        let mut value = valid_snapshot();
+        value["channels"] = json!(1);
+        assert_eq!(
+            validate_snapshot(&value, &uid).unwrap_err(),
+            "服务器频道数据无效"
+        );
+
+        let mut value = valid_snapshot();
+        value["members"] = json!({});
+        assert_eq!(
+            validate_snapshot(&value, &uid).unwrap_err(),
+            "服务器成员数据无效"
+        );
+
+        let mut value = valid_snapshot();
+        value["access"]["admin"] = json!("yes");
+        assert_eq!(
+            validate_snapshot(&value, &uid).unwrap_err(),
+            "服务器权限组或频道数据无效"
+        );
+
+        let mut value = valid_snapshot();
+        value["channels"][1]["kind"] = json!("video");
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "频道数据无效");
+
+        let mut value = valid_snapshot();
+        value["channels"][1]["id"] = json!("voice");
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "频道数据无效");
+
+        let mut value = valid_snapshot();
+        value["channels"][1]["name"] = json!("");
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "频道数据无效");
+
+        let mut value = valid_snapshot();
+        value["channels"][1]["id"] = json!("x".repeat(129));
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "频道数据无效");
+
+        let mut value = valid_snapshot();
+        let mut other = value["members"][0].clone();
+        other["uid"] = json!("short");
+        value["members"].as_array_mut().unwrap().push(other);
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "成员数据无效");
+
+        let mut value = valid_snapshot();
+        let mut other = value["members"][0].clone();
+        other["channel"] = json!("missing");
+        value["members"].as_array_mut().unwrap().push(other);
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "成员数据无效");
+
+        let mut value = valid_snapshot();
+        let duplicate = value["members"][0].clone();
+        value["members"].as_array_mut().unwrap().push(duplicate);
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "成员数据无效");
+
+        let mut value = valid_snapshot();
+        value["members"][0]["nickname"] = json!("x".repeat(257));
+        assert_eq!(validate_snapshot(&value, &uid).unwrap_err(), "成员数据无效");
+
+        let mut value = valid_snapshot();
+        value["members"][0]["uid"] = json!("b".repeat(43));
+        assert_eq!(
+            validate_snapshot(&value, &uid).unwrap_err(),
+            "服务器未确认当前成员频道"
+        );
+    }
+
+    #[test]
+    fn command_json_matches_previous_ui_shapes() {
+        assert_eq!(
+            Command::Join {
+                channel: "channel".into(),
+                password: String::new()
+            }
+            .to_json(),
+            json!({"type": "join", "channel": "channel", "password": ""})
+        );
+        assert_eq!(
+            Command::Text {
+                channel: "channel".into(),
+                text: "hello".into()
+            }
+            .to_json(),
+            json!({"type": "text", "scope": "channel", "channel": "channel", "text": "hello"})
+        );
+    }
 }

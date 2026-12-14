@@ -1,0 +1,104 @@
+//! Server control-channel payloads. Only fields the client interprets are
+//! modelled; the Server may send more and serde ignores the rest.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Snapshot {
+    pub access: Access,
+    #[serde(default)]
+    pub server: Option<ServerInfo>,
+    pub channels: Vec<Channel>,
+    pub members: Vec<Member>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Access {
+    pub admin: bool,
+    #[serde(default)]
+    pub server: Vec<String>,
+    #[serde(default)]
+    pub channels: Vec<ChannelAccess>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ChannelAccess {
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerInfo {
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub welcome: String,
+    #[serde(default)]
+    pub max_members: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub kind: ChannelKind,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    Text,
+    Voice,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Member {
+    pub uid: String,
+    pub nickname: String,
+    pub channel: String,
+    #[serde(default)]
+    pub slot: u16,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub priority: bool,
+    #[serde(default)]
+    pub input_muted: bool,
+    #[serde(default)]
+    pub output_muted: bool,
+    #[serde(default)]
+    pub permissions: Permissions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Permissions {
+    #[serde(default = "default_speak")]
+    pub speak: bool,
+    #[serde(default)]
+    pub text: bool,
+    #[serde(default)]
+    pub upload: bool,
+    #[serde(default)]
+    pub download: bool,
+    #[serde(default)]
+    pub delete_files: bool,
+}
+
+fn default_speak() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextMessage {
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub text: String,
+}

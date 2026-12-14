@@ -6,5 +6,4 @@ license = "MIT"
 
 [dependencies]
 gpui-kit = "=0.9.1"
-serde_json = "1"
 ycall-core = { path = "../ycall-core" }

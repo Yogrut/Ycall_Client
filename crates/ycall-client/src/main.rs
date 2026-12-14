@@ -1,17 +1,12 @@
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::gpui::*;
 use gpui_kit::prelude::FluentBuilder;
-use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
-use ycall_core::{Connection, Status};
-
-fn field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value[key].as_str().unwrap_or_default()
-}
+use ycall_core::{Bookmark, ChannelKind, Command, Connection, Status};
 
 struct Desktop {
     directory: PathBuf,
-    bookmarks: Vec<Value>,
+    bookmarks: Vec<Bookmark>,
     connection: Option<Connection>,
     status: Option<Status>,
     poll: Option<Task<()>>,
@@ -60,7 +55,14 @@ impl Desktop {
             } else {
                 ycall_core::credentials(&password, &channel_password)?
             };
-            let bookmark = json!({"id":ycall_core::bookmark_id(),"name":name.trim(),"address":address.trim(),"nickname":nickname.trim(),"default_channel":channel.trim(),"credentials":credentials});
+            let bookmark = Bookmark {
+                id: ycall_core::bookmark_id(),
+                name: name.trim().to_owned(),
+                address: address.trim().to_owned(),
+                nickname: nickname.trim().to_owned(),
+                default_channel: channel.trim().to_owned(),
+                credentials,
+            };
             ycall_core::save_bookmark(&self.directory, bookmark)
         })();
         match result {
@@ -151,9 +153,10 @@ impl Desktop {
         if self.pending_chat.is_some() || text.trim().is_empty() {
             return;
         }
-        match connection
-            .send(json!({"type":"text","scope":"channel","channel":channel,"text":text}))
-        {
+        match connection.send(Command::Text {
+            channel: channel.clone(),
+            text: text.clone(),
+        }) {
             Ok(()) => self.pending_chat = Some(text),
             Err(err) => self.notice = err,
         }
@@ -182,9 +185,9 @@ impl Desktop {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(field(message, "nickname").to_owned()),
+                                    .child(message.nickname.clone()),
                             )
-                            .child(div().child(field(message, "text").to_owned()))
+                            .child(div().child(message.text.clone()))
                     }),
             );
         let send = div()
@@ -251,7 +254,7 @@ impl Render for Desktop {
                     .child("Y"),
             );
         for (index, bookmark) in self.bookmarks.iter().enumerate() {
-            let name: String = field(bookmark, "name").chars().take(2).collect();
+            let name: String = bookmark.name.chars().take(2).collect();
             rail = rail.child(
                 div()
                     .id(("bookmark", index))
@@ -280,22 +283,20 @@ impl Render for Desktop {
         );
 
         let connected = self.status.as_ref().is_some_and(|s| s.phase == "connected");
-        let snapshot = self
-            .status
-            .as_ref()
-            .map(|s| &s.snapshot)
-            .unwrap_or(&Value::Null);
+        let snapshot = self.status.as_ref().and_then(|s| s.snapshot.as_ref());
         let active_id = self
             .status
             .as_ref()
             .map_or("", Status::channel_id)
             .to_owned();
-        let title = snapshot["channels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|channel| channel["id"] == active_id)
-            .map_or("Ycall", |channel| field(channel, "name"))
+        let title = snapshot
+            .and_then(|snapshot| {
+                snapshot
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == active_id)
+            })
+            .map_or("Ycall", |channel| channel.name.as_str())
             .to_owned();
         let mut sidebar = panel()
             .w(relative(0.22))
@@ -315,54 +316,54 @@ impl Render for Desktop {
                     .child("断开服务器")
                     .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
             );
-            for (kind, label) in [("text", "文字频道"), ("voice", "语音频道")] {
-                sidebar = sidebar.child(
-                    div()
-                        .px_2()
-                        .text_sm()
-                        .text_color(rgb(0xa5adb9))
-                        .child(label),
-                );
-                for channel in snapshot["channels"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|c| c["kind"] == kind)
-                {
-                    let id = field(channel, "id").to_owned();
-                    let command = json!({"type":"join","channel":id,"password":""});
+            if let Some(snapshot) = snapshot {
+                for (kind, label) in [
+                    (ChannelKind::Text, "文字频道"),
+                    (ChannelKind::Voice, "语音频道"),
+                ] {
                     sidebar = sidebar.child(
                         div()
-                            .id(SharedString::from(id.clone()))
-                            .p_2()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x34383f)))
-                            .rounded_md()
-                            .when(active_id == id, |row| row.bg(rgb(0x34383f)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(Err(err)) = this
-                                    .connection
-                                    .as_ref()
-                                    .map(|conn| conn.send(command.clone()))
-                                {
-                                    this.notice = err;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(field(channel, "name").to_owned()),
+                            .px_2()
+                            .text_sm()
+                            .text_color(rgb(0xa5adb9))
+                            .child(label),
                     );
-                    for member in snapshot["members"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|m| m["channel"] == id)
+                    for channel in snapshot
+                        .channels
+                        .iter()
+                        .filter(|channel| channel.kind == kind)
                     {
+                        let id = channel.id.clone();
+                        let join = id.clone();
                         sidebar = sidebar.child(
                             div()
-                                .pl_6()
-                                .text_sm()
-                                .child(field(member, "nickname").to_owned()),
+                                .id(SharedString::from(id.clone()))
+                                .p_2()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x34383f)))
+                                .rounded_md()
+                                .when(active_id == id, |row| row.bg(rgb(0x34383f)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(Err(err)) = this.connection.as_ref().map(|conn| {
+                                        conn.send(Command::Join {
+                                            channel: join.clone(),
+                                            password: String::new(),
+                                        })
+                                    }) {
+                                        this.notice = err;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(channel.name.clone()),
                         );
+                        for member in snapshot
+                            .members
+                            .iter()
+                            .filter(|member| member.channel == id)
+                        {
+                            sidebar = sidebar
+                                .child(div().pl_6().text_sm().child(member.nickname.clone()));
+                        }
                     }
                 }
             }
