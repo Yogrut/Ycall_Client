@@ -69,15 +69,27 @@ impl Identity {
             .sign(format!("Ycall/auth/v1\n{server}\n{audience}\n{nonce}").as_bytes());
         STANDARD.encode(signature.to_bytes())
     }
+
+    /// Sign a native-voice handshake hash for `Ycall/native/v2/<voice_id>`.
+    pub fn sign_voice_handshake(
+        &self,
+        server: &str,
+        handshake_hash_b64: &str,
+        voice_id: &str,
+    ) -> String {
+        let audience = format!("Ycall/native/v2/{voice_id}");
+        self.sign(server, handshake_hash_b64, &audience)
+    }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protection::platform;
 
+    #[cfg(windows)]
     #[test]
     fn device_uid_persists_and_corruption_never_replaces_it() {
+        use crate::protection::platform;
         let directory =
             std::env::temp_dir().join(format!("ycall-native-identity-{}", rand::random::<u64>()));
         let first = Identity::load(&directory, platform()).unwrap();
@@ -97,6 +109,99 @@ mod tests {
             fs::read(directory.join("identity.dpapi")).unwrap(),
             b"broken"
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    struct PlainProtection;
+    impl KeyProtection for PlainProtection {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(plaintext.to_vec())
+        }
+        fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(ciphertext.to_vec())
+        }
+    }
+
+    /// The Server's `crates/server/src/identity.rs` rules, re-implemented for
+    /// the test: "Ycall/auth/v1\\n{server}\\n{audience}\\n{nonce}", P-256 P1363
+    /// signature, UID = URL_SAFE_NO_PAD(SHA-256(uncompressed 65-byte public key)).
+    fn server_verify(
+        public: &str,
+        signature: &str,
+        server: &str,
+        nonce: &str,
+        audience: &str,
+    ) -> Result<String, String> {
+        use p256::ecdsa::{VerifyingKey, signature::Verifier};
+        let public = STANDARD
+            .decode(public)
+            .map_err(|_| "bad public key".to_owned())?;
+        if public.len() != 65 || public[0] != 4 {
+            return Err("bad public key".into());
+        }
+        let key = VerifyingKey::from_sec1_bytes(&public).map_err(|_| "bad public key")?;
+        let signature = Signature::from_slice(
+            &STANDARD
+                .decode(signature)
+                .map_err(|_| "bad signature".to_owned())?,
+        )
+        .map_err(|_| "bad signature")?;
+        let message = format!("Ycall/auth/v1\n{server}\n{audience}\n{nonce}");
+        key.verify(message.as_bytes(), &signature)
+            .map_err(|_| "server verify failed".to_owned())?;
+        Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(&public)))
+    }
+
+    #[test]
+    fn voice_handshake_signature_passes_the_server_rules() {
+        let directory =
+            std::env::temp_dir().join(format!("ycall-voice-sign-{}", rand::random::<u64>()));
+        let identity = Identity::load(&directory, &PlainProtection).unwrap();
+        let server = "server-id-1";
+        let hash = STANDARD.encode(Sha256::digest(b"handshake transcript"));
+        let voice = "voice-1";
+        let signature = identity.sign_voice_handshake(server, &hash, voice);
+        assert_eq!(STANDARD.decode(&signature).unwrap().len(), 64);
+
+        let audience = format!("Ycall/native/v2/{voice}");
+        let uid = server_verify(&identity.public, &signature, server, &hash, &audience).unwrap();
+        assert_eq!(uid, identity.uid);
+
+        assert!(
+            server_verify(
+                &identity.public,
+                &signature,
+                server,
+                &hash,
+                "Ycall/native/v2/other-voice"
+            )
+            .is_err()
+        );
+        assert!(
+            server_verify(
+                &identity.public,
+                &signature,
+                "other-server",
+                &hash,
+                &audience
+            )
+            .is_err()
+        );
+        let mut changed = STANDARD.decode(&hash).unwrap();
+        changed[0] ^= 1;
+        let changed = STANDARD.encode(changed);
+        assert!(server_verify(&identity.public, &signature, server, &changed, &audience).is_err());
+        assert!(
+            server_verify(
+                &identity.public,
+                &signature,
+                server,
+                &hash,
+                &format!("Ycall/native/v1/{voice}")
+            )
+            .is_err()
+        );
+
         fs::remove_dir_all(directory).unwrap();
     }
 }
