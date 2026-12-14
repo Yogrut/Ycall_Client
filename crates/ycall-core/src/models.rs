@@ -73,7 +73,7 @@ pub struct Member {
     pub permissions: Permissions,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Permissions {
     #[serde(default = "default_speak")]
     pub speak: bool,
@@ -91,6 +91,18 @@ fn default_speak() -> bool {
     true
 }
 
+impl Default for Permissions {
+    fn default() -> Self {
+        Self {
+            speak: true,
+            text: false,
+            upload: false,
+            download: false,
+            delete_files: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TextMessage {
     #[serde(default)]
@@ -99,6 +111,5 @@ pub struct TextMessage {
     pub nickname: String,
     #[serde(default)]
     pub channel: String,
-    #[serde(default)]
     pub text: String,
 }

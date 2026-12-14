@@ -55,10 +55,20 @@ pub fn load_bookmarks(directory: &Path) -> (Vec<Bookmark>, String) {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                match serde_json::from_value::<Vec<Bookmark>>(Value::Array(array)) {
-                    Ok(bookmarks) => (bookmarks, String::new()),
-                    Err(err) => (vec![], format!("无法读取书签：{err}")),
+                let mut bookmarks = Vec::with_capacity(array.len());
+                let mut skipped = 0usize;
+                for value in array {
+                    match serde_json::from_value::<Bookmark>(value) {
+                        Ok(bookmark) => bookmarks.push(bookmark),
+                        Err(_) => skipped += 1,
+                    }
                 }
+                let notice = if skipped == 0 {
+                    String::new()
+                } else {
+                    format!("有 {skipped} 条书签无法读取，已跳过")
+                };
+                (bookmarks, notice)
             }
             Err(err) => (vec![], format!("无法读取书签：{err}")),
         },
@@ -121,6 +131,23 @@ mod tests {
         assert_eq!(bookmark.id, "x");
         assert_eq!(bookmark.credentials, "");
         assert_eq!(bookmark.name, "");
+    }
+
+    #[test]
+    fn load_bookmarks_skips_bad_entries_and_keeps_good_ones() {
+        let directory =
+            std::env::temp_dir().join(format!("ycall-settings-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("settings.json"),
+            br#"{"bookmarks":[{"id":"good","name":"Good"}, 42, "nonsense"]}"#,
+        )
+        .unwrap();
+        let (loaded, notice) = load_bookmarks(&directory);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Good");
+        assert!(notice.contains("2"));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

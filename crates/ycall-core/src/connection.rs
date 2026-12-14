@@ -590,4 +590,31 @@ mod tests {
             json!({"type": "text", "scope": "channel", "channel": "channel", "text": "hello"})
         );
     }
+
+    #[test]
+    fn text_message_requires_text_while_permissions_default_to_speak() {
+        assert!(
+            serde_json::from_value::<TextMessage>(
+                json!({"uid": "u", "nickname": "n", "channel": "text"})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<TextMessage>(
+                json!({"uid": "u", "nickname": "n", "channel": "text", "text": "hi"})
+            )
+            .is_ok()
+        );
+        assert!(crate::models::Permissions::default().speak);
+        let member: crate::models::Member =
+            serde_json::from_value(json!({"uid": "u", "nickname": "n", "channel": "text"}))
+                .unwrap();
+        assert!(member.permissions.speak);
+        let member: crate::models::Member = serde_json::from_value(
+            json!({"uid": "u", "nickname": "n", "channel": "text", "permissions": {"text": true}}),
+        )
+        .unwrap();
+        assert!(member.permissions.speak);
+        assert!(member.permissions.text);
+    }
 }
