@@ -5,6 +5,7 @@
 //! Run (with a Server listening on 127.0.0.1:3040 that has a voice channel):
 //!   cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --out loopback.wav
 //!   cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --wav input.wav --out loopback.wav
+//!   cargo run -p ycall-voice --example loopback -- --loss 0.1 --out loopback.wav
 //!
 //! Only 48 kHz mono 16-bit PCM WAV input is accepted. Identities use a
 //! pass-through test KeyProtection, so this works on Linux as well.
@@ -16,7 +17,9 @@ use ycall_core::{
     Bookmark, ChannelKind, Command as CoreCommand, Connection, Identity, KeyProtection, Status,
     bookmark_options,
 };
-use ycall_voice::{FRAME_SAMPLES, SAMPLE_RATE, VoiceDecoder, VoiceEncoder, VoiceSession};
+use ycall_voice::{
+    AudioFrame, FRAME_SAMPLES, Mixer, MixerTotals, SAMPLE_RATE, VoiceEncoder, VoiceSession,
+};
 
 const SYNTH_FRAMES: usize = 400; // 8 s at 20 ms
 const SILENCE_START: usize = 250; // 5.0 s
@@ -37,11 +40,13 @@ struct Args {
     server: String,
     out: PathBuf,
     wav: Option<PathBuf>,
+    /// Simulated downlink loss rate, 0.0..=1.0.
+    loss: f64,
 }
 
 fn print_usage() {
     println!(
-        "用法: loopback [--server http://127.0.0.1:3040] [--out voice-loopback.wav] [--wav input.wav]"
+        "用法: loopback [--server http://127.0.0.1:3040] [--out voice-loopback.wav] [--wav input.wav] [--loss 0.1]"
     );
 }
 
@@ -50,11 +55,21 @@ fn parse_args() -> Result<Args, String> {
     let mut server = "http://127.0.0.1:3040".to_owned();
     let mut out = PathBuf::from("voice-loopback.wav");
     let mut wav = None;
+    let mut loss = 0.0f64;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--server" => server = args.next().ok_or("--server 缺少值")?,
             "--out" => out = PathBuf::from(args.next().ok_or("--out 缺少值")?),
             "--wav" => wav = Some(PathBuf::from(args.next().ok_or("--wav 缺少值")?)),
+            "--loss" => {
+                let value = args.next().ok_or("--loss 缺少值")?;
+                loss = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("--loss 必须是 0 到 1 之间的数字：{value}"))?;
+                if !(0.0..=1.0).contains(&loss) {
+                    return Err("--loss 必须在 0 到 1 之间".into());
+                }
+            }
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -62,7 +77,12 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("未知参数：{other}")),
         }
     }
-    Ok(Args { server, out, wav })
+    Ok(Args {
+        server,
+        out,
+        wav,
+        loss,
+    })
 }
 
 fn read_wav(path: &PathBuf) -> Result<Vec<i16>, String> {
@@ -132,24 +152,47 @@ fn synthetic_signal(frames: usize) -> Vec<i16> {
 
 /// `source[t]` corresponds to `decoded[t + delay]`; positive delay = codec lag.
 fn best_delay(source: &[i16], decoded: &[i16], max_delay: isize) -> isize {
-    let mut best = (0isize, f64::MIN);
-    for delay in -max_delay..=max_delay {
+    // Coarse-to-fine correlation on a 60k-sample window: the jitter buffer adds
+    // a 60 ms target delay plus codec look-ahead, and scanning every lag over
+    // the whole 8 s stream would be too slow in debug builds.
+    let window = source.len().min(decoded.len()).min(60_000);
+    let score = |delay: isize, stride: usize| -> f64 {
         let start = if delay < 0 { (-delay) as usize } else { 0 };
         let end = (source.len() as isize)
             .min(decoded.len() as isize - delay)
             .max(0) as usize;
+        let end = end.min(window);
         if end <= start {
-            continue;
+            return f64::MIN;
         }
         let mut sum = 0.0f64;
-        for t in start..end {
+        let mut t = start;
+        while t < end {
             sum += f64::from(source[t]) * f64::from(decoded[(t as isize + delay) as usize]);
+            t += stride;
         }
-        if sum > best.1 {
-            best = (delay, sum);
+        sum
+    };
+    let mut best = (0isize, f64::MIN);
+    let mut delay = -max_delay;
+    while delay <= max_delay {
+        let value = score(delay, 4);
+        if value > best.1 {
+            best = (delay, value);
+        }
+        delay += 8;
+    }
+    let center = best.0;
+    let mut refined = (center, f64::MIN);
+    // A chirp's correlation peak is broad; maximize SNR directly in a small
+    // window around the coarse lag to land on the true sample alignment.
+    for delay in (center - 24)..=(center + 24) {
+        let value = snr_db(source, decoded, delay);
+        if value > refined.1 {
+            refined = (delay, value);
         }
     }
-    best.0
+    refined.0
 }
 
 fn snr_db(source: &[i16], decoded: &[i16], delay: isize) -> f64 {
@@ -166,6 +209,64 @@ fn snr_db(source: &[i16], decoded: &[i16], delay: isize) -> f64 {
         error += (s - d) * (s - d);
     }
     10.0 * (signal / error.max(1e-12)).log10()
+}
+
+/// Deterministic pseudo-random downlink loss mask (`--loss`).
+fn loss_mask(frames: usize, rate: f64) -> Vec<bool> {
+    let mut state = 0x5EED_1234u64;
+    (0..frames)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let uniform = (state >> 33) as f64 / f64::from(1u32 << 31);
+            uniform < rate
+        })
+        .collect()
+}
+
+/// Feed one received frame per 20 ms tick through the Mixer (one jitter buffer
+/// and decoder per speaker slot), dropping seqs in `mask`. The returned PCM
+/// includes the initial target-delay silence and a short flush tail.
+fn mix_downlink(
+    frames: usize,
+    received: &HashMap<u16, AudioFrame>,
+    mask: &[bool],
+    slots: &[u8],
+) -> Result<(Vec<i16>, MixerTotals), String> {
+    let base = Instant::now();
+    let mut mixer = Mixer::new();
+    mixer.set_slots(slots);
+    let mut pcm = Vec::new();
+    let mut done: Option<(u64, MixerTotals)> = None;
+    for step in 0..(frames as u64 + 60) {
+        let at = base + Duration::from_millis(step * 20);
+        if (step as usize) < frames && !mask[step as usize] {
+            let seq = step as u16;
+            if let Some(frame) = received.get(&seq) {
+                mixer.push(frame.clone(), at);
+            }
+        }
+        pcm.extend_from_slice(&mixer.tick(at));
+        if done.is_none() {
+            let totals = mixer.totals();
+            let produced = totals.played + totals.fec_recovered + totals.plc_frames;
+            if produced >= frames as u64 {
+                done = Some((step, totals));
+            }
+        }
+        if let Some((stop_step, _)) = done
+            && step >= stop_step + 6
+        {
+            // Keep a few ticks of PCM tail for alignment (codec look-ahead is
+            // not a whole frame); stats were frozen when all frames were out.
+            break;
+        }
+    }
+    let totals = done
+        .map(|(_, totals)| totals)
+        .unwrap_or_else(|| mixer.totals());
+    Ok((pcm, totals))
 }
 
 async fn wait_status(
@@ -261,10 +362,30 @@ async fn main() -> Result<(), String> {
     let frames = source.len() / FRAME_SAMPLES;
 
     let mut encoder = VoiceEncoder::new()?;
+    if args.loss > 0.0 {
+        // Without in-band FEC + packet-loss hint the encoder embeds no LBRR and
+        // the jitter buffer cannot recover a lost frame from the next packet.
+        encoder.set_inband_fec(true)?;
+        encoder.set_packet_loss_perc((args.loss * 100.0).round() as i32)?;
+        encoder.set_voice_signal(true)?;
+    }
     let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(frames);
     for chunk in source.chunks_exact(FRAME_SAMPLES) {
         encoded.push(encoder.encode(chunk.try_into().expect("chunk size"))?);
     }
+
+    // Baseline for the --loss comparison: same signal/mode/bitrate, FEC off.
+    let plain_encoded: Option<Vec<Vec<u8>>> = if args.loss > 0.0 {
+        let mut plain_encoder = VoiceEncoder::new()?;
+        plain_encoder.set_voice_signal(true)?;
+        let mut packets = Vec::with_capacity(frames);
+        for chunk in source.chunks_exact(FRAME_SAMPLES) {
+            packets.push(plain_encoder.encode(chunk.try_into().expect("chunk size"))?);
+        }
+        Some(packets)
+    } else {
+        None
+    };
 
     let base = std::env::temp_dir().join(format!(
         "ycall-loopback-{}",
@@ -308,6 +429,10 @@ async fn main() -> Result<(), String> {
     })
     .await?
     .server_id;
+    let members_b = wait_status(&connection_b, "成员列表", |status| {
+        status.snapshot.is_some()
+    })
+    .await?;
 
     let session_a = VoiceSession::connect(&endpoint_a, &identity_a, &server_id_a).await?;
     let session_b = VoiceSession::connect(&endpoint_b, &identity_b, &server_id_b).await?;
@@ -338,7 +463,7 @@ async fn main() -> Result<(), String> {
         Ok::<(), String>(())
     });
 
-    let mut received: HashMap<u16, Vec<u8>> = HashMap::new();
+    let mut received: HashMap<u16, AudioFrame> = HashMap::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     while received.len() < frames {
         if Instant::now() >= deadline {
@@ -353,7 +478,7 @@ async fn main() -> Result<(), String> {
         match tokio::time::timeout(Duration::from_millis(200), session_b.recv()).await {
             Ok(Ok(frame)) => {
                 if (frame.seq as usize) < frames {
-                    received.insert(frame.seq, frame.bytes);
+                    received.insert(frame.seq, frame);
                 }
             }
             Ok(Err(error)) => return Err(error),
@@ -364,18 +489,44 @@ async fn main() -> Result<(), String> {
         .await
         .map_err(|error| format!("发送任务失败：{error}"))??;
 
-    let mut decoder = VoiceDecoder::new()?;
-    let mut decoded: Vec<i16> = Vec::with_capacity(frames * FRAME_SAMPLES);
-    let mut concealed = 0usize;
-    for seq in 0..frames as u16 {
-        match received.get(&seq) {
-            Some(bytes) => decoded.extend_from_slice(&decoder.decode(Some(bytes))?),
-            None => {
-                concealed += 1;
-                decoded.extend_from_slice(&decoder.decode(None)?);
-            }
+    let mut mask = vec![false; frames];
+    let mut dropped = 0usize;
+    if args.loss > 0.0 {
+        mask = loss_mask(frames, args.loss);
+        dropped = mask.iter().filter(|&&dropped| dropped).count();
+    }
+
+    // The Snapshot maps slots to UIDs; also accept any slot seen on the wire.
+    let mut slots: Vec<u8> = members_b
+        .snapshot
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .members
+                .iter()
+                .map(|member| member.slot as u8)
+                .collect()
+        })
+        .unwrap_or_default();
+    for frame in received.values() {
+        if !slots.contains(&frame.slot) {
+            slots.push(frame.slot);
         }
     }
+    slots.sort_unstable();
+    slots.dedup();
+
+    let (mixed, main_totals) = mix_downlink(frames, &received, &mask, &slots)?;
+    let delay = best_delay(&source, &mixed, 6_000);
+    if delay < 0 || delay as usize + source.len() > mixed.len() {
+        return Err(format!(
+            "对齐后采样不足：delay={delay}，解码 {} 采样，需要 {}",
+            mixed.len(),
+            source.len()
+        ));
+    }
+    let aligned = &mixed[delay as usize..delay as usize + source.len()];
+    let snr = snr_db(&source, &mixed, delay);
 
     let spec = WavSpec {
         channels: 1,
@@ -385,7 +536,7 @@ async fn main() -> Result<(), String> {
     };
     let mut writer = WavWriter::create(&args.out, spec)
         .map_err(|error| format!("无法创建 WAV {}：{error}", args.out.display()))?;
-    for &sample in &decoded {
+    for &sample in aligned {
         writer
             .write_sample(sample)
             .map_err(|error| format!("写入 WAV 失败：{error}"))?;
@@ -399,18 +550,71 @@ async fn main() -> Result<(), String> {
     let max_len = encoded.iter().map(Vec::len).max().unwrap_or(0);
     let duration = frames as f64 * 20.0 / 1000.0;
     let bitrate_kbps = total_payload as f64 * 8.0 / duration / 1000.0;
-    let delay = best_delay(&source, &decoded, 1_500);
-    let snr = snr_db(&source, &decoded, delay);
+
+    let comparison = if let Some(plain) = &plain_encoded {
+        // Same loss mask and same slots through the same mixer pipeline, but
+        // with FEC-off packets; both encoders' bitrates are reported together
+        // with their SNRs so the comparison is fair.
+        let mut plain_received: HashMap<u16, AudioFrame> = HashMap::new();
+        for (index, packet) in plain.iter().enumerate() {
+            if let Some(base_frame) = received.get(&(index as u16)) {
+                plain_received.insert(
+                    index as u16,
+                    AudioFrame {
+                        slot: base_frame.slot,
+                        priority: base_frame.priority,
+                        epoch: base_frame.epoch,
+                        seq: index as u16,
+                        ts: base_frame.ts,
+                        bytes: packet.clone(),
+                    },
+                );
+            }
+        }
+        let (plain_mixed, plain_totals) = mix_downlink(frames, &plain_received, &mask, &slots)?;
+        let plain_delay = best_delay(&source, &plain_mixed, 6_000);
+        let plain_snr = snr_db(&source, &plain_mixed, plain_delay);
+        let plain_bytes: usize = plain.iter().map(Vec::len).sum();
+        let plain_kbps = plain_bytes as f64 * 8.0 / duration / 1000.0;
+        Some((plain_snr, plain_kbps, plain_totals))
+    } else {
+        None
+    };
 
     println!("==== 文件回环报告 ====");
     println!("输入: {source_desc}");
-    println!("帧数: {frames}（{} 帧由 PLC 补出）", concealed);
+    println!("帧数: {frames}");
     println!("发出帧数: {frames}；收到帧数: {}", received.len());
+    if args.loss > 0.0 {
+        println!(
+            "模拟下行丢包: {:.1}%（丢弃 {dropped}/{frames} 帧，固定种子 LCG）",
+            args.loss * 100.0
+        );
+    }
     println!("Opus 平均包长: {average_len:.2} 字节；最大: {max_len} 字节");
     println!("平均码率: {bitrate_kbps:.2} kbps（按 20 ms 帧时长计算）");
     println!("下行单包总开销: 56 字节（20 外层头 + 8 nonce + 16 tag + 12 内层头）+ Opus 载荷");
     println!("下行平均包大小: {:.2} 字节", average_len + 56.0);
+    println!(
+        "解码统计（抖动缓冲+混音）: Frame {}；FEC 恢复 {}；PLC {}；Silence {}；resync {}",
+        main_totals.played,
+        main_totals.fec_recovered,
+        main_totals.plc_frames,
+        main_totals.silence_ticks,
+        main_totals.resyncs
+    );
     println!("对齐延迟: {delay} 采样；对齐后 SNR: {snr:.2} dB（仅用于回归对比，不代表主观音质）");
+    if let Some((plain_snr, plain_kbps, plain_totals)) = &comparison {
+        println!("同丢包率对比（相同丢包掩码）：");
+        println!(
+            "  抖动+FEC: SNR {snr:.2} dB，编码平均码率 {bitrate_kbps:.2} kbps，FEC 恢复 {}，PLC {}，Silence {}",
+            main_totals.fec_recovered, main_totals.plc_frames, main_totals.silence_ticks
+        );
+        println!(
+            "  无 FEC:   SNR {plain_snr:.2} dB，编码平均码率 {plain_kbps:.2} kbps，FEC 恢复 {}，PLC {}，Silence {}",
+            plain_totals.fec_recovered, plain_totals.plc_frames, plain_totals.silence_ticks
+        );
+    }
     if args.wav.is_none() && frames >= SILENCE_END {
         let silence: Vec<usize> = encoded[SILENCE_START..SILENCE_END]
             .iter()

@@ -456,4 +456,112 @@ mod tests {
         assert!(validate_audio_payload(&[0u8; 960], 960).is_ok());
         assert!(validate_audio_payload(&[0u8; 1], 960).is_ok());
     }
+
+    fn cipher_pair() -> (Cipher, Cipher) {
+        let params: snow::params::NoiseParams = PATTERN.parse().unwrap();
+        let responder_keys = Builder::new(params.clone()).generate_keypair().unwrap();
+        let mut initiator = Builder::new(params.clone())
+            .remote_public_key(&responder_keys.public)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut responder = Builder::new(params)
+            .local_private_key(&responder_keys.private)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+        let mut buffer = [0u8; 1024];
+        let mut out = [0u8; 1024];
+        let n = initiator.write_message(&[], &mut buffer).unwrap();
+        responder.read_message(&buffer[..n], &mut out).unwrap();
+        let n = responder.write_message(&[], &mut buffer).unwrap();
+        initiator.read_message(&buffer[..n], &mut out).unwrap();
+        (
+            Cipher {
+                state: initiator.into_stateless_transport_mode().unwrap(),
+                send_nonce: 0,
+                replay: Replay::default(),
+            },
+            Cipher {
+                state: responder.into_stateless_transport_mode().unwrap(),
+                send_nonce: 0,
+                replay: Replay::default(),
+            },
+        )
+    }
+
+    fn seal_with_nonce(sender: &mut Cipher, nonce: u64, id: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+        let saved = sender.send_nonce;
+        sender.send_nonce = nonce;
+        let packet = sender.seal(payload, id).unwrap();
+        sender.send_nonce = saved;
+        packet
+    }
+
+    #[test]
+    fn downlink_replay_window_is_256_and_forgeries_do_not_consume_nonces() {
+        let id = [11u8; 16];
+
+        // Out of order is accepted once; duplicates are rejected.
+        let (mut sender, mut receiver) = cipher_pair();
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 100, &id, b"a"), &id)
+                .is_ok()
+        );
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 99, &id, b"a"), &id)
+                .is_ok()
+        );
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 99, &id, b"a"), &id)
+                .is_err()
+        );
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 100, &id, b"a"), &id)
+                .is_err()
+        );
+
+        // Window boundary: 255 back from the newest accepted, 256 rejected.
+        let (mut sender, mut receiver) = cipher_pair();
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 300, &id, b"a"), &id)
+                .is_ok()
+        );
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 45, &id, b"a"), &id)
+                .is_ok()
+        ); // 300 - 255
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 45, &id, b"a"), &id)
+                .is_err()
+        );
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 44, &id, b"a"), &id)
+                .is_err()
+        ); // 300 - 256
+
+        // A forged ciphertext fails and does not consume its nonce/window bit.
+        let (mut sender, mut receiver) = cipher_pair();
+        let mut forged = seal_with_nonce(&mut sender, 0, &id, b"audio");
+        *forged.last_mut().unwrap() ^= 0xff;
+        assert!(receiver.open(&forged, &id).is_err());
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 0, &id, b"audio"), &id)
+                .is_ok()
+        );
+        assert!(
+            receiver
+                .open(&seal_with_nonce(&mut sender, 1, &id, b"audio"), &id)
+                .is_ok()
+        );
+    }
 }

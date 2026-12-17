@@ -63,6 +63,8 @@ cargo test -p ycall-voice --test codec_loopback -- --ignored --nocapture
 
 - `ycall_voice::VoiceEncoder`：48 kHz 单声道、20 ms（960 采样）帧、VoIP 应用类型，默认码率 28 kbps，默认关闭 FEC 和 DTX；提供码率、复杂度、FEC、预期丢包百分比、DTX、VBR 的设置方法。
 - `ycall_voice::VoiceDecoder`：每个说话者一个实例；`decode(Some(packet))` 正常解码，`decode(None)` 做丢包补偿；`decode_fec(next_packet)` 用下一个包做带内 FEC 恢复。三者都返回 960 采样。
+- `ycall_voice::JitterBuffer`：按说话人的抖动缓冲。seq 按 u16 回绕比较；epoch 切换或到达间隔 >500 ms / ts 跳变 >1 s 时视为新的说话段并重新同步（该样本不计入抖动估计）；目标延迟 `clamp(base + 2·EWMA抖动, min, max)`，默认 60 ms、最大 200 ms；缺帧时下一包带 LBRR 就用 `decode_fec`，否则 `decode(None)` PLC；连续丢包超过 5 帧输出 `Silence` 并等待重同步；缓冲上限 500 ms；播放锚点取最近 100 个包 `arrival − seq×20 ms` 的最小值（跟随时钟漂移）。
+- `ycall_voice::Mixer`：按 slot 管理多个说话人（每人独立 VoiceDecoder + JitterBuffer），每 20 ms 输出 i32 累加、限幅到 i16 的混音 PCM；未知 slot 先缓存最多 8 帧，`set_slots`（来自 Snapshot.members）后灌入；说话人 5 秒无包回收；epoch 变化时重建该 slot 的解码器。
 
 文件回环示例（先自行启动一个带语音频道的 `feat/voice-v2` 服务端，默认地址 `http://127.0.0.1:3040`）：
 
@@ -70,6 +72,8 @@ cargo test -p ycall-voice --test codec_loopback -- --ignored --nocapture
 cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --out voice-loopback.wav
 # 也可以读 48 kHz 单声道 16-bit PCM WAV：
 cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --wav input.wav --out voice-loopback.wav
+# 模拟 10% 下行丢包（开 FEC，并同时报告无 FEC 基准的 SNR 与编码码率）：
+cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --loss 0.1 --out voice-loopback.wav
 ```
 
-示例会合成 8 秒测试信号（扫频 + 低幅噪声 + 1 秒静音），编码后由客户端 A 发给真实服务端、客户端 B 接收解码并写出 WAV，然后报告发出/收到帧数、平均/最大包长、平均码率、下行单包总开销（56 字节 + Opus 载荷）、对齐后 SNR 和静音段包长。
+示例会合成 8 秒测试信号（扫频 + 低幅噪声 + 1 秒静音），编码后由客户端 A 发给真实服务端、客户端 B 接收后经 `Mixer`（抖动缓冲 + 混音 + 解码）写出 WAV，然后报告发出/收到帧数、平均/最大包长、平均码率、下行单包总开销（56 字节 + Opus 载荷）、解码统计（Frame/FEC/PLC/Silence）、对齐后 SNR 和静音段包长。`--loss` 在接收侧用固定种子随机丢帧模拟下行丢包，并并排给出「抖动+FEC」和「无 FEC」两条路径的 SNR 与编码平均码率。
