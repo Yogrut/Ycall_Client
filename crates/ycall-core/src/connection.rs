@@ -4,6 +4,7 @@
 use crate::command::Command;
 use crate::identity::Identity;
 use crate::models::{Snapshot, TextMessage, VoiceEndpoint};
+use crate::protection::KeyProtection;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -183,9 +184,10 @@ async fn run(
     mut options: Options,
     state: Arc<Mutex<Status>>,
     mut commands: mpsc::Receiver<Value>,
+    protection: &'static dyn KeyProtection,
 ) -> Result<(), String> {
     let address = origin(&options.address)?;
-    let identity = Identity::load(&directory, crate::protection::platform())?;
+    let identity = Identity::load(&directory, protection)?;
     edit(&state, |s| s.uid = identity.uid.clone());
     let endpoint = format!("{}/api/ycall/ws", address.replacen("http", "ws", 1));
     let config = WebSocketConfig::default()
@@ -352,6 +354,9 @@ async fn run(
         let Some(mut command) = command else {
             return Ok(());
         };
+        if command["type"] == "voice" {
+            edit(&state, |s| s.voice_endpoint = None);
+        }
         if pending.len() >= 16 {
             return Err("服务器请求未完成，已停止连接".into());
         }
@@ -389,6 +394,14 @@ async fn run(
 
 impl Connection {
     pub fn start(directory: PathBuf, options: Options) -> Result<Self, String> {
+        Self::start_with(directory, options, crate::protection::platform())
+    }
+
+    pub fn start_with(
+        directory: PathBuf,
+        options: Options,
+        protection: &'static dyn KeyProtection,
+    ) -> Result<Self, String> {
         origin(&options.address)?;
         if options.nickname.trim().is_empty() || options.nickname.chars().count() > 64 {
             return Err("请输入有效昵称".into());
@@ -401,7 +414,14 @@ impl Connection {
         thread::Builder::new()
             .name("ycall-control".into())
             .spawn(move || {
-                let result = run_worker(directory, options, &worker_state, stop, receiver);
+                let result = run_worker(
+                    directory,
+                    options,
+                    &worker_state,
+                    stop,
+                    receiver,
+                    protection,
+                );
                 edit(&worker_state, |status| {
                     status.phase = "disconnected".into();
                     status.snapshot = None;
@@ -444,6 +464,7 @@ fn run_worker(
     state: &Arc<Mutex<Status>>,
     stop: CancellationToken,
     receiver: mpsc::Receiver<Value>,
+    protection: &'static dyn KeyProtection,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -454,7 +475,7 @@ fn run_worker(
         tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(()),
-            result = run(directory, options, state.clone(), receiver) => result,
+            result = run(directory, options, state.clone(), receiver, protection) => result,
         }
     });
     // An OS DNS lookup can outlive cancellation. Bound shutdown on the worker.

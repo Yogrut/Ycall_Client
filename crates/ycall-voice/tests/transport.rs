@@ -7,10 +7,22 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use ycall_core::{
-    Bookmark, ChannelKind, Command as CoreCommand, Connection, Identity, Status, bookmark_options,
-    platform,
+    Bookmark, ChannelKind, Command as CoreCommand, Connection, Identity, KeyProtection, Status,
+    bookmark_options, platform,
 };
 use ycall_voice::VoiceSession;
+
+/// Test-only pass-through protection: identity.dpapi holds the raw scalar.
+struct PlainProtection;
+impl KeyProtection for PlainProtection {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(plaintext.to_vec())
+    }
+    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(ciphertext.to_vec())
+    }
+}
+static PLAIN_PROTECTION: PlainProtection = PlainProtection;
 
 struct Server {
     child: Child,
@@ -107,14 +119,14 @@ async fn wait_status(
 
 async fn connect_client(port: u16, directory: PathBuf, nickname: &str) -> (Connection, Identity) {
     std::fs::create_dir_all(&directory).unwrap();
-    let identity = Identity::load(&directory, platform()).unwrap();
+    let identity = Identity::load(&directory, &PLAIN_PROTECTION).unwrap();
     let bookmark = Bookmark {
         address: format!("http://127.0.0.1:{port}"),
         nickname: nickname.into(),
         ..Default::default()
     };
     let options = bookmark_options(&bookmark, platform()).unwrap();
-    let connection = Connection::start(directory, options).unwrap();
+    let connection = Connection::start_with(directory, options, &PLAIN_PROTECTION).unwrap();
     wait_status(&connection, "welcome", |status| {
         status.phase == "connected" && status.snapshot.is_some()
     })

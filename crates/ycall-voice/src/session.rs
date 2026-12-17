@@ -79,6 +79,12 @@ impl Cipher {
     }
 }
 
+/// One authenticated UDP voice session.
+///
+/// Callers must keep calling [`VoiceSession::recv`] and drain it regularly.
+/// The Server answers every PING with a PONG; if the caller stops calling
+/// `recv` (for example while only sending), those PONGs will eventually fill
+/// the socket receive buffer.
 pub struct VoiceSession {
     socket: Arc<UdpSocket>,
     cipher: Arc<Mutex<Cipher>>,
@@ -118,7 +124,7 @@ impl VoiceSession {
             (endpoint.max_datagram as usize).max(64)
         };
 
-        let socket = UdpSocket::bind("0.0.0.0:0")
+        let socket = UdpSocket::bind(bind_address_for(address))
             .await
             .map_err(|error| format!("无法创建语音套接字：{error}"))?;
         socket
@@ -255,9 +261,7 @@ impl VoiceSession {
 
     /// Send one upstream AUDIO: `[2, codec 0, seq u16, ts u32, bytes]`.
     pub async fn send_audio(&self, seq: u16, ts: u32, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() > self.max_opus {
-            return Err("语音载荷超过服务器允许的上限".into());
-        }
+        validate_audio_payload(bytes, self.max_opus)?;
         let packet = {
             let mut cipher = self
                 .cipher
@@ -301,13 +305,30 @@ impl VoiceSession {
         }
     }
 
-    /// The most recently sealed packet (including AUTH/keepalive/audio), for
-    /// transport tests that need to replay a real ciphertext.
+    /// 最近一个音频包：由 `send_audio` 封装的最后一段密文，供传输测试重放
+    /// 真实包使用（不包含 AUTH 与保活包）。
     pub fn last_sent_packet(&self) -> Option<Vec<u8>> {
         self.last_sent.lock().ok().and_then(|last| last.clone())
     }
 
     pub fn close(self) {}
+}
+
+fn bind_address_for(remote: SocketAddr) -> &'static str {
+    match remote {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    }
+}
+
+fn validate_audio_payload(bytes: &[u8], max_opus: usize) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("语音载荷不能为空".into());
+    }
+    if bytes.len() > max_opus {
+        return Err("语音载荷超过服务器允许的上限".into());
+    }
+    Ok(())
 }
 
 impl Drop for VoiceSession {
@@ -417,5 +438,22 @@ mod tests {
             assert_eq!(receiver.open(&packet, &id).unwrap(), b"frame");
         }
         assert_eq!(sender.send_nonce, 3);
+    }
+
+    #[test]
+    fn bind_address_follows_the_endpoint_family() {
+        assert_eq!(
+            bind_address_for("127.0.0.1:30500".parse().unwrap()),
+            "0.0.0.0:0"
+        );
+        assert_eq!(bind_address_for("[::1]:30500".parse().unwrap()), "[::]:0");
+    }
+
+    #[test]
+    fn audio_payload_rejects_empty_and_oversize_but_accepts_the_limits() {
+        assert!(validate_audio_payload(&[], 960).is_err());
+        assert!(validate_audio_payload(&[0u8; 961], 960).is_err());
+        assert!(validate_audio_payload(&[0u8; 960], 960).is_ok());
+        assert!(validate_audio_payload(&[0u8; 1], 960).is_ok());
     }
 }
