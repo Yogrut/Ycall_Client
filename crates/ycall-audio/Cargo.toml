@@ -1,0 +1,15 @@
+[package]
+name = "ycall-audio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+rubato = "5.1.1"
+crossbeam-queue = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
+
+[dev-dependencies]
+ycall-voice = { path = "../ycall-voice" }
