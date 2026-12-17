@@ -712,4 +712,82 @@ mod tests {
         assert!((hz - 1000.0).abs() < 30.0, "estimated tone {hz} Hz");
         assert!(left.iter().any(|&value| value != 0.0));
     }
+
+    #[test]
+    fn capture_pipeline_is_deterministic_across_real_callback_chunks_without_d2_spikes() {
+        // Real callback chunk sizes observed on the Windows devices (frames per
+        // callback, stereo): 448, 100, 441, 1000. Cycle them repeatedly.
+        let pattern = [448usize, 100, 441, 1000];
+        for rate in [44_100u32, 96_000, 48_000] {
+            let total_frames: usize = pattern.iter().sum::<usize>() * 20;
+            let mut interleaved = Vec::with_capacity(total_frames * 2);
+            for i in 0..total_frames {
+                let t = i as f32 / rate as f32;
+                let sample = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+                interleaved.push(sample); // left
+                interleaved.push(sample); // right (downmix average stays the same)
+            }
+
+            // Reference: the whole signal fed in a single call.
+            let mut whole = CapturePipeline::new(rate, 2).unwrap();
+            let mut whole_out = Vec::new();
+            whole.process(&interleaved, |frame| whole_out.push(frame));
+
+            // Same signal fed in realistic callback-sized chunks.
+            let mut chunked = CapturePipeline::new(rate, 2).unwrap();
+            let mut chunked_out = Vec::new();
+            let mut pos = 0usize;
+            let mut chunk_index = 0usize;
+            while pos < total_frames {
+                let frames = pattern[chunk_index % pattern.len()].min(total_frames - pos);
+                chunked.process(&interleaved[pos * 2..(pos + frames) * 2], |frame| {
+                    chunked_out.push(frame)
+                });
+                pos += frames;
+                chunk_index += 1;
+            }
+            assert!(!whole_out.is_empty(), "rate {rate}: no output frames");
+            assert_eq!(
+                chunked_out, whole_out,
+                "rate {rate}: chunked output differs from one-shot output"
+            );
+
+            // Second difference over every steady-state output sample (including
+            // across frame boundaries). A chunk-boundary discontinuity would be
+            // a huge spike. The first `output_delay` output frames are the FFT
+            // resampler's startup transient (silence → tone step, e.g. 320
+            // frames at 44.1k), so the spike check starts after that delay.
+            let samples: Vec<f32> = whole_out
+                .iter()
+                .flat_map(|frame| frame.iter().map(|&s| f32::from(s)))
+                .collect();
+            let skip = whole.resampler_delay_frames() + 32;
+            let steady = &samples[skip.min(samples.len())..];
+            let mut max_d2 = 0.0f32;
+            let mut max_at = 0usize;
+            for (index, window) in steady.windows(3).enumerate() {
+                let d2 = (window[2] - 2.0 * window[1] + window[0]).abs();
+                if d2 > max_d2 {
+                    max_d2 = d2;
+                    max_at = index + 1;
+                }
+            }
+            if max_d2 > 1500.0 {
+                let lo = max_at.saturating_sub(6);
+                let hi = (max_at + 7).min(steady.len());
+                eprintln!("  spike at steady sample {max_at}: {:?}", &steady[lo..hi]);
+            }
+            eprintln!(
+                "capture determinism rate {rate}: {} frames, {} samples, max |d2| = {max_d2}",
+                whole_out.len(),
+                samples.len()
+            );
+            // 1 kHz at amplitude 0.5 has |Δ²| ≈ A ω² ≈ 280 i16 units. Generous
+            // headroom, but any chunk-boundary jump would be far larger.
+            assert!(
+                max_d2 < 2000.0,
+                "rate {rate}: second-difference spike {max_d2}"
+            );
+        }
+    }
 }

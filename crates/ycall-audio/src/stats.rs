@@ -21,6 +21,10 @@ pub struct AudioConfig {
     pub target_level_frames: usize,
     /// How often the playback ticker wakes to check the ring water level.
     pub ticker_poll_ms: u64,
+    /// Diagnostic tap: copy raw interleaved callback samples (as f32) into a
+    /// lock-free queue that `AudioIo::drain_raw_f32` can drain. Off by default;
+    /// the callback only does one preallocated `ArrayQueue::push` per sample.
+    pub raw_capture_tap: bool,
 }
 
 impl Default for AudioConfig {
@@ -30,6 +34,7 @@ impl Default for AudioConfig {
             playback_ring_frames: 6,
             target_level_frames: 3,
             ticker_poll_ms: 5,
+            raw_capture_tap: false,
         }
     }
 }

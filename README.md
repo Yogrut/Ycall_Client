@@ -95,3 +95,13 @@ cargo run -p ycall-audio --example echo -- --seconds 10
 ```
 
 采集麦克风 → Opus 编码 → 解码 → 直接写播放环，不走网络；用来验证设备和链路延迟。每秒打印统计和估算延迟（采集帧 + 设备回调缓冲 + ring 目标水位 + 重采样延迟）。`--seconds N` 跑 N 秒后自动退出（默认一直跑到关闭）。**采集时钟和播放时钟来自两个设备，长时间 echo 偶尔 underrun 或丢帧属于时钟漂移，这一步不处理。**
+
+诊断开关（WAV 默认写到当前目录，可用 `--out-dir DIR` 指定目录）：
+
+| 参数 | 输出 | 内容 |
+|---|---|---|
+| `--dump-raw` | `raw.wav` | 采集回调的原始样本，f32 交错（原生采样率/声道） |
+| `--dump-48k` | `capture48k.wav` | 重采样并混成单声道后的 48 kHz 单声道（编码前） |
+| `--dump-decoded` | `decoded.wav` | Opus 解码后、进播放环前的 PCM |
+| `--tone` | — | 不用麦克风：只开输出流，由水位 ticker 直接向播放路径送 440 Hz 正弦（不能与 `--dump-raw/--dump-48k` 同用） |
+| `--no-opus` | — | 旁路编解码：采集 PCM 直接送播放（此时 `decoded.wav` 与 `capture48k.wav` 逐样本相同） |

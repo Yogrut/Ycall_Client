@@ -8948,6 +8948,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "crossbeam-queue",
+ "hound",
  "rubato",
  "ycall-voice",
 ]

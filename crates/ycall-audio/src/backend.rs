@@ -12,6 +12,7 @@ use crate::ring::{CaptureQueue, PlaybackRing, ticker_pull_budget};
 use crate::stats::{AudioConfig, AudioStats, DeviceInfo};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig, SupportedStreamConfig};
+use crossbeam_queue::ArrayQueue;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
@@ -20,6 +21,7 @@ use std::time::Duration;
 struct Shared {
     capture: CaptureQueue,
     playback: PlaybackRing,
+    raw_tap: Option<RawTap>,
     stream_errors: AtomicU64,
     in_cb_last: AtomicU32,
     in_cb_min: AtomicU32,
@@ -29,14 +31,27 @@ struct Shared {
     out_cb_max: AtomicU32,
 }
 
+/// Diagnostic tap for `--dump-raw`: raw interleaved callback samples as f32.
+const RAW_TAP_CAPACITY: usize = 480_000;
+
+struct RawTap {
+    queue: ArrayQueue<f32>,
+    dropped: AtomicU64,
+}
+
 impl Shared {
     fn new(config: &AudioConfig) -> Self {
         let capture = CaptureQueue::new(config.capture_queue_frames);
         let playback = PlaybackRing::new(config.playback_ring_frames);
         playback.prefill_silence(config.target_level_frames);
+        let raw_tap = config.raw_capture_tap.then(|| RawTap {
+            queue: ArrayQueue::new(RAW_TAP_CAPACITY),
+            dropped: AtomicU64::new(0),
+        });
         Self {
             capture,
             playback,
+            raw_tap,
             stream_errors: AtomicU64::new(0),
             in_cb_last: AtomicU32::new(0),
             in_cb_min: AtomicU32::new(u32::MAX),
@@ -151,6 +166,15 @@ where
                     &shared.in_cb_max,
                     (data.len() / channel_count) as u32,
                 );
+                if let Some(tap) = &shared.raw_tap {
+                    // Diagnostic tap only: lock-free push of the raw callback
+                    // samples converted to f32 (no allocation).
+                    for &sample in data {
+                        if tap.queue.push(sample.to_f32()).is_err() {
+                            tap.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 pipeline.process(data, |frame| shared.capture.push_frame(frame));
             },
             move |_error| {
@@ -248,99 +272,118 @@ impl Drop for TickerHandle {
 pub struct AudioIo {
     shared: Arc<Shared>,
     config: AudioConfig,
-    input_info: DeviceInfo,
-    output_info: DeviceInfo,
+    input_info: Option<DeviceInfo>,
+    output_info: Option<DeviceInfo>,
     input_delay_frames: usize,
     output_delay_frames: usize,
-    _input_stream: cpal::platform::Stream,
-    _output_stream: cpal::platform::Stream,
+    _input_stream: Option<cpal::platform::Stream>,
+    _output_stream: Option<cpal::platform::Stream>,
 }
 
 impl AudioIo {
     /// Open the default input and output devices (WASAPI shared mode), start
     /// the streams and prefill the playback ring to `target_level_frames`.
     pub fn start(config: AudioConfig) -> Result<Self, String> {
+        Self::start_impl(config, true, true)
+    }
+
+    /// Open only the default output device. Used by the `--tone` diagnostic so
+    /// the microphone is not opened at all.
+    pub fn start_playback_only(config: AudioConfig) -> Result<Self, String> {
+        Self::start_impl(config, false, true)
+    }
+
+    fn start_impl(
+        config: AudioConfig,
+        open_input: bool,
+        open_output: bool,
+    ) -> Result<Self, String> {
         let host = cpal::default_host();
-        let input_device = host
-            .default_input_device()
-            .ok_or_else(|| "找不到默认输入设备".to_owned())?;
-        let output_device = host
-            .default_output_device()
-            .ok_or_else(|| "找不到默认输出设备".to_owned())?;
-        let input_name = input_device.to_string();
-        let output_name = output_device.to_string();
-
-        let pick_in = pick_config(
-            input_device
-                .supported_input_configs()
-                .map(|iter| iter.collect()),
-            input_device.default_input_config(),
-            "输入",
-        )?;
-        let pick_out = pick_config(
-            output_device
-                .supported_output_configs()
-                .map(|iter| iter.collect()),
-            output_device.default_output_config(),
-            "输出",
-        )?;
-
-        let in_rate = pick_in.config.sample_rate();
-        let in_channels = pick_in.config.channels();
-        let in_format = pick_in.config.sample_format();
-        let out_rate = pick_out.config.sample_rate();
-        let out_channels = pick_out.config.channels();
-        let out_format = pick_out.config.sample_format();
-
-        let capture_pipeline = CapturePipeline::new(in_rate, in_channels)?;
-        let input_delay_frames = capture_pipeline.resampler_delay_frames();
-        let playback_pipeline = PlaybackPipeline::new(out_rate, out_channels)?;
-        let output_delay_frames = playback_pipeline.resampler_delay_frames();
-
-        let mut input_route = pick_in.route;
-        if input_delay_frames > 0 {
-            input_route.push_str(&format!("；重采样延迟 {input_delay_frames} 帧"));
-        }
-        let mut output_route = pick_out.route;
-        if output_delay_frames > 0 {
-            output_route.push_str(&format!("；重采样延迟 {output_delay_frames} 帧"));
-        }
-        let input_info = DeviceInfo {
-            name: input_name,
-            sample_rate: in_rate,
-            channels: in_channels,
-            route: input_route,
-        };
-        let output_info = DeviceInfo {
-            name: output_name,
-            sample_rate: out_rate,
-            channels: out_channels,
-            route: output_route,
-        };
-
         let shared = Arc::new(Shared::new(&config));
-        let input_stream = build_input_dispatched(
-            &input_device,
-            in_format,
-            pick_in.config.config(),
-            in_channels,
-            shared.clone(),
-            capture_pipeline,
-        )?;
-        let output_stream = build_output_dispatched(
-            &output_device,
-            out_format,
-            pick_out.config.config(),
-            out_channels,
-            shared.clone(),
-            playback_pipeline,
-        )?;
-        input_stream
-            .play()
-            .map_err(|error| format!("无法启动采集流：{error}"))?;
-        output_stream
-            .play()
-            .map_err(|error| format!("无法启动播放流：{error}"))?;
+
+        let mut input_info = None;
+        let mut input_stream = None;
+        let mut input_delay_frames = 0usize;
+        if open_input {
+            let device = host
+                .default_input_device()
+                .ok_or_else(|| "找不到默认输入设备".to_owned())?;
+            let name = device.to_string();
+            let pick = pick_config(
+                device.supported_input_configs().map(|iter| iter.collect()),
+                device.default_input_config(),
+                "输入",
+            )?;
+            let rate = pick.config.sample_rate();
+            let channels = pick.config.channels();
+            let format = pick.config.sample_format();
+            let pipeline = CapturePipeline::new(rate, channels)?;
+            input_delay_frames = pipeline.resampler_delay_frames();
+            let mut route = pick.route;
+            if input_delay_frames > 0 {
+                route.push_str(&format!("；重采样延迟 {input_delay_frames} 帧"));
+            }
+            let stream = build_input_dispatched(
+                &device,
+                format,
+                pick.config.config(),
+                channels,
+                shared.clone(),
+                pipeline,
+            )?;
+            stream
+                .play()
+                .map_err(|error| format!("无法启动采集流：{error}"))?;
+            input_stream = Some(stream);
+            input_info = Some(DeviceInfo {
+                name,
+                sample_rate: rate,
+                channels,
+                route,
+            });
+        }
+
+        let mut output_info = None;
+        let mut output_stream = None;
+        let mut output_delay_frames = 0usize;
+        if open_output {
+            let device = host
+                .default_output_device()
+                .ok_or_else(|| "找不到默认输出设备".to_owned())?;
+            let name = device.to_string();
+            let pick = pick_config(
+                device.supported_output_configs().map(|iter| iter.collect()),
+                device.default_output_config(),
+                "输出",
+            )?;
+            let rate = pick.config.sample_rate();
+            let channels = pick.config.channels();
+            let format = pick.config.sample_format();
+            let pipeline = PlaybackPipeline::new(rate, channels)?;
+            output_delay_frames = pipeline.resampler_delay_frames();
+            let mut route = pick.route;
+            if output_delay_frames > 0 {
+                route.push_str(&format!("；重采样延迟 {output_delay_frames} 帧"));
+            }
+            let stream = build_output_dispatched(
+                &device,
+                format,
+                pick.config.config(),
+                channels,
+                shared.clone(),
+                pipeline,
+            )?;
+            stream
+                .play()
+                .map_err(|error| format!("无法启动播放流：{error}"))?;
+            output_stream = Some(stream);
+            output_info = Some(DeviceInfo {
+                name,
+                sample_rate: rate,
+                channels,
+                route,
+            });
+        }
 
         Ok(Self {
             shared,
@@ -401,12 +444,12 @@ impl AudioIo {
         })
     }
 
-    pub fn input_info(&self) -> &DeviceInfo {
-        &self.input_info
+    pub fn input_info(&self) -> Option<&DeviceInfo> {
+        self.input_info.as_ref()
     }
 
-    pub fn output_info(&self) -> &DeviceInfo {
-        &self.output_info
+    pub fn output_info(&self) -> Option<&DeviceInfo> {
+        self.output_info.as_ref()
     }
 
     pub fn input_resampler_delay_frames(&self) -> usize {
@@ -419,6 +462,27 @@ impl AudioIo {
 
     pub fn capture_queue_len(&self) -> usize {
         self.shared.capture.len()
+    }
+
+    /// Drain raw interleaved capture samples (f32) collected by the diagnostic
+    /// tap (`AudioConfig::raw_capture_tap`). Called from a non-audio thread.
+    pub fn drain_raw_f32(&self, out: &mut Vec<f32>) -> usize {
+        let Some(tap) = &self.shared.raw_tap else {
+            return 0;
+        };
+        let mut count = 0;
+        while let Some(sample) = tap.queue.pop() {
+            out.push(sample);
+            count += 1;
+        }
+        count
+    }
+
+    pub fn raw_tap_dropped(&self) -> u64 {
+        self.shared
+            .raw_tap
+            .as_ref()
+            .map_or(0, |tap| tap.dropped.load(Ordering::Relaxed))
     }
 
     pub fn stats(&self) -> AudioStats {
@@ -434,8 +498,8 @@ impl AudioIo {
             ring_level_max_frames: ring.level_max_frames,
             playback_written_frames: ring.written_frames,
             playback_overflow_frames: ring.overflow_frames,
-            input: Some(self.input_info.clone()),
-            output: Some(self.output_info.clone()),
+            input: self.input_info.clone(),
+            output: self.output_info.clone(),
             input_callback_frames_last: self.shared.in_cb_last.load(Ordering::Relaxed),
             input_callback_frames_min: min_or_zero(self.shared.in_cb_min.load(Ordering::Relaxed)),
             input_callback_frames_max: self.shared.in_cb_max.load(Ordering::Relaxed),

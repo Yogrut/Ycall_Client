@@ -13,3 +13,4 @@ cpal = "0.18.2"
 
 [dev-dependencies]
 ycall-voice = { path = "../ycall-voice" }
+hound = "3.5"
