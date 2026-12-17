@@ -19,7 +19,14 @@ Windows 桌面客户端，**Rust + GPUI**（`gpui-kit 0.9.1`）。界面与逻�
 
 ## 构建与运行
 
-环境：Windows x64、Rust 1.85+（edition 2024）。
+环境：Windows x64、Rust **1.87+**（edition 2024；`opus-codec 0.2.0` 的最低要求）、
+**CMake**（PATH 中可找到）和 **MSVC C 工具链**（VS 2022 C++ Build Tools 的 `cl.exe`）。
+
+`ycall-voice` 使用 `opus-codec 0.2.0`，由 CMake 从 vendored libopus 1.5.2 源码构建静态库。
+不需要 libclang/LLVM：crate 自带预生成的 `src/bindings.rs`，请勿删除它；也不要开启
+`system-lib`（需要系统 libopus / pkg-config）或 `dred`（不支持 Windows）。CMake 可以
+`python -m pip install --user cmake` 装在用户目录，或通过 Visual Studio Installer 勾选
+“C++ CMake tools for Windows”。
 
 ```powershell
 cargo build --release
@@ -36,7 +43,7 @@ cargo run --release -- D:\path\to\data
 
 ## 语音传输集成测试
 
-`ycall-voice` 的集成测试需要真实的 `feat/voice-v2` 服务端，默认 `#[ignore]`，不会随普通 `cargo test` 运行。
+`ycall-voice` 的集成测试（`transport` 和 `codec_loopback`）需要真实的 `feat/voice-v2` 服务端，默认 `#[ignore]`，不会随普通 `cargo test` 运行。两个测试都用测试用的直通 `KeyProtection`（不走 Windows DPAPI），Linux 也可以跑。
 
 ```powershell
 # 在 Ycall_Server 仓库（feat/voice-v2）构建
@@ -45,6 +52,24 @@ cargo build -p ycall-server
 # 在本仓库
 $env:YCALL_SERVER_BIN = "D:\SYStemFiles\文档\Git repository\Ycall-repos\Ycall_Server\target\debug\ycall-server.exe"
 cargo test -p ycall-voice --test transport -- --ignored --nocapture
+cargo test -p ycall-voice --test codec_loopback -- --ignored --nocapture
 ```
 
 集成测试用临时数据库和随机端口启动服务端，两个客户端各自用临时身份登录、加入语音频道、完成 UDP 语音握手，然后检查 100 个合成帧的转发以及伪造/重放/超长包被拒后连接仍存活。
+
+`codec_loopback` 检查 Opus 编码 → 真实服务端转发 → 解码后的对齐 SNR（阈值 12.0 dB；实测 15.09 dB，留约 3 dB 余量）。
+
+## Opus 编解码与文件回环
+
+- `ycall_voice::VoiceEncoder`：48 kHz 单声道、20 ms（960 采样）帧、VoIP 应用类型，默认码率 28 kbps，默认关闭 FEC 和 DTX；提供码率、复杂度、FEC、预期丢包百分比、DTX、VBR 的设置方法。
+- `ycall_voice::VoiceDecoder`：每个说话者一个实例；`decode(Some(packet))` 正常解码，`decode(None)` 做丢包补偿；`decode_fec(next_packet)` 用下一个包做带内 FEC 恢复。三者都返回 960 采样。
+
+文件回环示例（先自行启动一个带语音频道的 `feat/voice-v2` 服务端，默认地址 `http://127.0.0.1:3040`）：
+
+```powershell
+cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --out voice-loopback.wav
+# 也可以读 48 kHz 单声道 16-bit PCM WAV：
+cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --wav input.wav --out voice-loopback.wav
+```
+
+示例会合成 8 秒测试信号（扫频 + 低幅噪声 + 1 秒静音），编码后由客户端 A 发给真实服务端、客户端 B 接收解码并写出 WAV，然后报告发出/收到帧数、平均/最大包长、平均码率、下行单包总开销（56 字节 + Opus 载荷）、对齐后 SNR 和静音段包长。

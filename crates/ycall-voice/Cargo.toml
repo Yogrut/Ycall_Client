@@ -7,6 +7,10 @@ license = "MIT"
 [dependencies]
 ycall-core = { path = "../ycall-core" }
 snow = "0.10.0"
+opus-codec = "=0.2.0"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync"] }
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+hound = "3.5"
