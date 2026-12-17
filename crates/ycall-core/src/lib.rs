@@ -14,7 +14,7 @@ pub use connection::{Connection, Options, Status, origin};
 pub use identity::Identity;
 pub use models::{
     Access, Channel, ChannelAccess, ChannelKind, Member, Permissions, ServerInfo, Snapshot,
-    TextMessage,
+    TextMessage, VoiceEndpoint,
 };
 pub use protection::{KeyProtection, platform};
 pub use settings::{

@@ -113,3 +113,14 @@ pub struct TextMessage {
     pub channel: String,
     pub text: String,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceEndpoint {
+    pub request: String,
+    pub voice: String,
+    pub protocol: u8,
+    pub address: String,
+    pub server_key: String,
+    pub max_datagram: u16,
+    pub max_opus: u16,
+}

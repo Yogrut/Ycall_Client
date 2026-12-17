@@ -1,0 +1,12 @@
+[package]
+name = "ycall-voice"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+ycall-core = { path = "../ycall-core" }
+snow = "0.10.0"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync"] }
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }

@@ -3,7 +3,7 @@
 //! commands and reads a versioned projection. No Server/ID business code is linked.
 use crate::command::Command;
 use crate::identity::Identity;
-use crate::models::{Snapshot, TextMessage};
+use crate::models::{Snapshot, TextMessage, VoiceEndpoint};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -50,6 +50,8 @@ pub struct Status {
     pub snapshot: Option<Snapshot>,
     pub messages: Arc<std::collections::VecDeque<TextMessage>>,
     pub chat_reply: Option<(u64, bool)>,
+    pub server_id: String,
+    pub voice_endpoint: Option<VoiceEndpoint>,
 }
 impl Status {
     pub fn channel_id(&self) -> &str {
@@ -76,6 +78,8 @@ impl Default for Status {
             snapshot: None,
             messages: Arc::default(),
             chat_reply: None,
+            server_id: String::new(),
+            voice_endpoint: None,
         }
     }
 }
@@ -242,6 +246,7 @@ async fn run(
             s.message = "已连接服务器".into();
             s.snapshot = Some(snapshot.clone());
             s.uid = identity.uid.clone();
+            s.server_id = server.clone();
         });
         Ok::<Snapshot, String>(snapshot)
     };
@@ -331,6 +336,13 @@ async fn run(
                         });
                     }
                     Some("notice") => edit(&state, |s| s.message = event["message"].as_str().unwrap_or("服务器通知").into()),
+                    Some("voice_endpoint") => {
+                        if let Ok(endpoint) =
+                            serde_json::from_value::<VoiceEndpoint>(event.clone())
+                        {
+                            edit(&state, |s| s.voice_endpoint = Some(endpoint));
+                        }
+                    }
                     Some("challenge" | "welcome") | None => return Err("服务器连接状态无效".into()),
                     Some(_) => {}, // Media/management events are not implemented by this control-only stage.
                 }
@@ -393,6 +405,7 @@ impl Connection {
                 edit(&worker_state, |status| {
                     status.phase = "disconnected".into();
                     status.snapshot = None;
+                    status.voice_endpoint = None;
                     status.message = result.err().unwrap_or_else(|| "已断开服务器".into());
                 });
             })
@@ -616,5 +629,47 @@ mod tests {
         .unwrap();
         assert!(member.permissions.speak);
         assert!(member.permissions.text);
+    }
+
+    #[test]
+    fn voice_and_controls_commands_match_the_server_json() {
+        assert_eq!(
+            Command::Voice {
+                request: "v1".into()
+            }
+            .to_json(),
+            json!({"type": "voice", "request": "v1"})
+        );
+        assert_eq!(
+            Command::Controls {
+                request: "c1".into(),
+                send: true,
+                receive: false
+            }
+            .to_json(),
+            json!({"type": "controls", "request": "c1", "send": true, "receive": false})
+        );
+    }
+
+    #[test]
+    fn voice_endpoint_event_parses_all_fields_for_both_protocol_values() {
+        for protocol in [1u8, 2u8] {
+            let endpoint: VoiceEndpoint = serde_json::from_value(json!({
+                "type": "voice_endpoint",
+                "request": "7",
+                "voice": "d93821eb-6aa4-4219-acdc-c51ddea79a85",
+                "protocol": protocol,
+                "address": "127.0.0.1:30500",
+                "server_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "max_datagram": 1200,
+                "max_opus": 960
+            }))
+            .unwrap();
+            assert_eq!(endpoint.request, "7");
+            assert_eq!(endpoint.protocol, protocol);
+            assert_eq!(endpoint.address, "127.0.0.1:30500");
+            assert_eq!(endpoint.max_datagram, 1200);
+            assert_eq!(endpoint.max_opus, 960);
+        }
     }
 }

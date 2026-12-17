@@ -33,3 +33,18 @@ cargo run --release -- D:\path\to\data
 
 - 已实现：书签增删与保存、连接/断开、频道列表与文字消息、连接状态展示、设备身份加载。
 - 未实现：原生 UDP 语音与音频设备（控制通道准入不代表音频就绪）、文件与图片、身份/书签跨设备同步、好友与跨 ID 聊天。
+
+## 语音传输集成测试
+
+`ycall-voice` 的集成测试需要真实的 `feat/voice-v2` 服务端，默认 `#[ignore]`，不会随普通 `cargo test` 运行。
+
+```powershell
+# 在 Ycall_Server 仓库（feat/voice-v2）构建
+cargo build -p ycall-server
+
+# 在本仓库
+$env:YCALL_SERVER_BIN = "D:\SYStemFiles\文档\Git repository\Ycall-repos\Ycall_Server\target\debug\ycall-server.exe"
+cargo test -p ycall-voice --test transport -- --ignored --nocapture
+```
+
+集成测试用临时数据库和随机端口启动服务端，两个客户端各自用临时身份登录、加入语音频道、完成 UDP 语音握手，然后检查 100 个合成帧的转发以及伪造/重放/超长包被拒后连接仍存活。

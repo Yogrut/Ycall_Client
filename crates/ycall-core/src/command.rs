@@ -5,8 +5,22 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    Join { channel: String, password: String },
-    Text { channel: String, text: String },
+    Join {
+        channel: String,
+        password: String,
+    },
+    Text {
+        channel: String,
+        text: String,
+    },
+    Voice {
+        request: String,
+    },
+    Controls {
+        request: String,
+        send: bool,
+        receive: bool,
+    },
 }
 
 impl Command {
@@ -17,6 +31,16 @@ impl Command {
             }
             Self::Text { channel, text } => {
                 json!({"type":"text","scope":"channel","channel":channel,"text":text})
+            }
+            Self::Voice { request } => {
+                json!({"type":"voice","request":request})
+            }
+            Self::Controls {
+                request,
+                send,
+                receive,
+            } => {
+                json!({"type":"controls","request":request,"send":send,"receive":receive})
             }
         }
     }
