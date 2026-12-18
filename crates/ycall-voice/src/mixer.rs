@@ -123,6 +123,24 @@ impl Mixer {
         self.pending_unknown.get(&slot).map_or(0, VecDeque::len)
     }
 
+    /// Total number of buffered (not yet played) jitter-buffer packets across
+    /// all live speakers. Used by VoiceCall's stats.
+    pub fn jitter_buffered_packets(&self) -> usize {
+        self.speakers
+            .values()
+            .map(|speaker| speaker.jitter.buffered_packets())
+            .sum()
+    }
+
+    /// Highest current adaptive playout target across live speakers, in ms
+    /// (`None` when there is no speaker).
+    pub fn max_target_delay_ms(&self) -> Option<u32> {
+        self.speakers
+            .values()
+            .map(|speaker| speaker.jitter.target_delay_ms())
+            .max()
+    }
+
     /// Jitter counters across live and already-reclaimed speakers.
     pub fn totals(&self) -> MixerTotals {
         let mut totals = self.retired_totals.clone();

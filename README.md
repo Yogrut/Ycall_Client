@@ -125,3 +125,37 @@ cargo run --release -p ycall-audio --example echo -- --play capture48k.wav
 - `--play FILE.wav`：不打开输入流，只开输出流；要求 48 kHz / 单声道 / 16-bit PCM WAV，末帧不足 960 采样补零。
 - 两个模式结束时都会打印 `播放完成：写入 … 帧，underrun …`、输出回调耗时（平均/最大/超过缓冲一半次数）和 stream_errors。
 - `spawn_ticker` 的 `tick` 现在返回 `Option<[i16; 960]>`：`Some` 产帧；`None` 表示内容结束（ticker 线程退出），`--tone` 和实时 Mixer 会一直返回 `Some`。
+
+## 语音通话（VoiceCall，5a）
+
+`ycall_voice::VoiceCall` 把控制连接与语音传输、音频设备接起来（不涉及 GPUI）：
+
+`Connection 的 voice_endpoint 事件 → VoiceSession Noise 握手 → controls{send:true,receive:true} → AudioIo（或 FakeAudio）+ 收发/播放线程`
+
+- **调用分工**：调用方先 `Command::Join` 语音频道 + `Command::Voice{request}`；`VoiceCall::start(connection, identity, config, open_audio)` 从 `Connection` 的 `voice_endpoint` 事件开始（轮询 `status_since` ~50 ms），握手成功后发 `controls`，再打开音频、起 ticker 与收发任务；`wait_live(timeout)` 等 `Live`。
+- **发送任务**：按采集队列的节拍（`try_recv_capture`；无帧时 sleep 1 ms）→ `VoiceEncoder` → `send_audio(seq, ts)`。`seq = frame_index as u16`、`ts = frame_index*960`（u16/u32 回绕）；**不另起 20 ms 时钟**（输入设备时钟由采集回调给出，另起定时器会漂移）。mute 时仍取帧并推进时钟，但不 encode、不发包。
+- **接收任务**：`session.recv().await` 返回后**立刻 `Instant::now()`**，把 `(AudioFrame, arrival)` 入有界队列（默认 64 帧）；ticker 线程 drain 后把 arrival **原样**传给 `Mixer.push`（不能在 ticker 取时间，否则抖动估计被量化到 ticker 节拍、自适应延迟失效）。`recv` 永远不被队列阻塞：队列满时 `try_send` 失败只丢帧计数，保证 PONG 一直及时读走。
+- **播放**：ticker 线程独占 `Mixer`；每次水位 < target 时：drain snapshot slots → `set_slots`，drain 接收队列 → `push`，`Mixer.tick(now)` → `write_frame`。**没有 speaker 也持续 tick 并写全 0 帧**（避免设备 underrun）；deafen 时仍 push/tick，但写全 0 帧。`stop` 时 tick 返回 `None` 结束线程。
+- **状态机** `CallState`/`CallPhase`（原子无锁）：`Idle → WaitingEndpoint → Handshaking → Live → Stopped/Failed`；mute/deafen 是原子标志：`audio_send_enabled = Live && !muted`、`audio_play_enabled = Live && !deafened`。
+- **有界队列**：采集队列 10（AudioIo）、播放 ring 6/target 3（AudioIo）、接收→ticker 64、snapshot slot 更新 8；音频回调不加锁/不分配，`Mixer` 只在 ticker 线程。
+- **`CallAudio` trait** 是最小音频接缝：Windows 下 `impl CallAudio for ycall_audio::AudioIo`；无声卡/集成测试用 `FakeAudio`（20 ms 假 ticker + 内存采集队列/播放帧记录）。
+- **`CallStats`**：发送/接收帧、mute 跳过、send/encode/recv 错误、接收队列丢弃、capture 丢弃、`MixerTotals`（late / overflow / duplicates / plc / fec / silence / resync…）、`jitter_target_delay_ms`、**`jitter_buffered_packets`（当前包数）与 `jitter_buffered_packets_max`（历史最大值）**、`underruns`、播放水位（当前/min/max）、`stream_errors` 等。
+- **stop**：`controls{send:false, receive:false}`（best effort）→ 停 ticker → drop 音频设备 → 取消收发任务 → drop `VoiceSession`。`ycall_core::Command` 没有 VoiceStop，服务端会话由控制连接断开/超时清理。
+
+示例（Windows 真机，**请戴耳机**）：
+
+```powershell
+cargo run --release -p ycall-voice --example call -- --server http://127.0.0.1:3040 --channel 大厅 --nickname alice
+# 可选 --data-dir DIR（默认 %LOCALAPPDATA%\Ycall\Desktop）、--seconds N（Live 后跑 N 秒自动退出）；Ctrl+C 干净停止
+```
+
+`--channel` 接受语音频道 id 或名称；找不到会列出服务器上的语音频道。每秒统计包含发送/接收帧数与速率、丢包相关计数、抖动目标延迟、抖动缓冲当前/历史最大包数、播放水位、underrun 等。
+
+集成测试（真实服务端 + `FakeAudio`，无需声卡，Linux 也可跑；默认 `#[ignore]`）：
+
+```powershell
+$env:YCALL_SERVER_BIN = "...\ycall-server.exe"
+cargo test -p ycall-voice --test call -- --ignored --nocapture
+```
+
+验证：握手→controls、A→B 音频（slot/Opus 可解码）、B→A 播放、mute 停包但会话与接收/keepalive 仍在、unmute 恢复、deafen 静音帧且 recv/mixer 继续、stop 后无包且 ticker 停止。`transport`/`codec_loopback` 仍保持 ignored。
