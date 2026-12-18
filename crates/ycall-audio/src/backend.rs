@@ -14,15 +14,17 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig, SupportedStreamConfig};
 use crossbeam_queue::ArrayQueue;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Shared {
     capture: CaptureQueue,
     playback: PlaybackRing,
     raw_tap: Option<RawTap>,
     stream_errors: AtomicU64,
+    stream_error_log: StreamErrorLog,
+    started: Instant,
     in_cb_last: AtomicU32,
     in_cb_min: AtomicU32,
     in_cb_max: AtomicU32,
@@ -53,6 +55,8 @@ impl Shared {
             playback,
             raw_tap,
             stream_errors: AtomicU64::new(0),
+            stream_error_log: StreamErrorLog::new(),
+            started: Instant::now(),
             in_cb_last: AtomicU32::new(0),
             in_cb_min: AtomicU32::new(u32::MAX),
             in_cb_max: AtomicU32::new(0),
@@ -61,6 +65,126 @@ impl Shared {
             out_cb_max: AtomicU32::new(0),
         }
     }
+}
+
+const STREAM_INPUT: u8 = 0;
+const STREAM_OUTPUT: u8 = 1;
+const MAX_STREAM_ERROR_EVENTS: usize = 16;
+const STREAM_ERROR_DESC_BYTES: usize = 256;
+
+/// One preallocated stream-error slot. The cpal error callback only stores
+/// atomics here (kind, stream direction, elapsed ms, description bytes).
+struct StreamErrorSlot {
+    /// 0 = empty, non-zero = published error-kind code (stored last with Release).
+    kind: AtomicU8,
+    stream: AtomicU8,
+    elapsed_ms: AtomicU32,
+    desc_len: AtomicU16,
+    desc: [AtomicU8; STREAM_ERROR_DESC_BYTES],
+}
+
+/// Fixed-size, allocation-free log for cpal stream errors.
+struct StreamErrorLog {
+    next: AtomicU32,
+    dropped: AtomicU32,
+    slots: [StreamErrorSlot; MAX_STREAM_ERROR_EVENTS],
+}
+
+impl StreamErrorLog {
+    fn new() -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            dropped: AtomicU32::new(0),
+            slots: std::array::from_fn(|_| StreamErrorSlot {
+                kind: AtomicU8::new(0),
+                stream: AtomicU8::new(0),
+                elapsed_ms: AtomicU32::new(0),
+                desc_len: AtomicU16::new(0),
+                desc: std::array::from_fn(|_| AtomicU8::new(0)),
+            }),
+        }
+    }
+
+    /// Called from a cpal error callback. Atomics only: no allocation, no lock.
+    fn record(&self, kind: u8, stream: u8, elapsed_ms: u32, message: Option<&str>) {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) as usize;
+        if index >= MAX_STREAM_ERROR_EVENTS {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let slot = &self.slots[index];
+        slot.stream.store(stream, Ordering::Relaxed);
+        slot.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
+        let mut len = 0usize;
+        if let Some(text) = message {
+            let mut end = text.len().min(STREAM_ERROR_DESC_BYTES);
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            for (i, &byte) in text.as_bytes()[..end].iter().enumerate() {
+                slot.desc[i].store(byte, Ordering::Relaxed);
+            }
+            len = end;
+        }
+        slot.desc_len.store(len as u16, Ordering::Relaxed);
+        // Publish the valid marker last (readers load it with Acquire).
+        slot.kind.store(kind, Ordering::Release);
+    }
+}
+
+/// cpal 0.18 `ErrorKind` → stable small code for the atomic slot.
+fn stream_error_kind_code(kind: cpal::ErrorKind) -> u8 {
+    use cpal::ErrorKind as K;
+    match kind {
+        K::DeviceBusy => 1,
+        K::DeviceChanged => 2,
+        K::DeviceNotAvailable => 3,
+        K::HostUnavailable => 4,
+        K::InvalidInput => 5,
+        K::PermissionDenied => 6,
+        K::RealtimeDenied => 7,
+        K::ResourceExhausted => 8,
+        K::StreamInvalidated => 9,
+        K::UnsupportedConfig => 10,
+        K::UnsupportedOperation => 11,
+        K::Xrun => 12,
+        K::BackendError => 13,
+        K::Other => 14,
+        _ => 15,
+    }
+}
+
+fn stream_error_kind_name(code: u8) -> &'static str {
+    match code {
+        1 => "DeviceBusy",
+        2 => "DeviceChanged",
+        3 => "DeviceNotAvailable",
+        4 => "HostUnavailable",
+        5 => "InvalidInput",
+        6 => "PermissionDenied",
+        7 => "RealtimeDenied",
+        8 => "ResourceExhausted",
+        9 => "StreamInvalidated",
+        10 => "UnsupportedConfig",
+        11 => "UnsupportedOperation",
+        12 => "Xrun",
+        13 => "BackendError",
+        14 => "Other",
+        _ => "UnknownVariant",
+    }
+}
+
+/// One stream error recorded in the callback, decoded outside it.
+#[derive(Clone, Debug)]
+pub struct StreamErrorEvent {
+    /// cpal `ErrorKind` variant name (e.g. `DeviceNotAvailable`, `BackendError`).
+    pub kind: &'static str,
+    /// `"输入"` or `"输出"`.
+    pub stream: &'static str,
+    /// Milliseconds since the audio streams were created.
+    pub elapsed_ms: u32,
+    /// cpal's description text (`cpal::Error::message()`), if any.
+    pub message: Option<String>,
 }
 
 fn record_callback_frames(last: &AtomicU32, min: &AtomicU32, max: &AtomicU32, frames: u32) {
@@ -177,9 +301,18 @@ where
                 }
                 pipeline.process(data, |frame| shared.capture.push_frame(frame));
             },
-            move |_error| {
-                // cpal error callback: atomic increment only, no allocation.
+            move |error: cpal::Error| {
+                // cpal error callback: atomics only, no allocation. The error
+                // kind, stream direction, elapsed time and cpal's description
+                // text are copied into a preallocated fixed slot; formatting
+                // and printing happen outside the callback.
                 error_shared.stream_errors.fetch_add(1, Ordering::Relaxed);
+                error_shared.stream_error_log.record(
+                    stream_error_kind_code(error.kind()),
+                    STREAM_INPUT,
+                    error_shared.started.elapsed().as_millis() as u32,
+                    error.message(),
+                );
             },
             None,
         )
@@ -235,8 +368,15 @@ where
                     shared.playback.note_underrun();
                 }
             },
-            move |_error| {
+            move |error: cpal::Error| {
+                // cpal error callback: atomics only, no allocation (see input).
                 error_shared.stream_errors.fetch_add(1, Ordering::Relaxed);
+                error_shared.stream_error_log.record(
+                    stream_error_kind_code(error.kind()),
+                    STREAM_OUTPUT,
+                    error_shared.started.elapsed().as_millis() as u32,
+                    error.message(),
+                );
             },
             None,
         )
@@ -483,6 +623,49 @@ impl AudioIo {
             .raw_tap
             .as_ref()
             .map_or(0, |tap| tap.dropped.load(Ordering::Relaxed))
+    }
+
+    /// Stream errors recorded in the cpal error callbacks: kind, input/output
+    /// stream, elapsed time and cpal's description text (decoded outside the
+    /// callback). Sorted by elapsed time.
+    pub fn stream_error_events(&self) -> Vec<StreamErrorEvent> {
+        let mut events = Vec::new();
+        for slot in &self.shared.stream_error_log.slots {
+            let kind = slot.kind.load(Ordering::Acquire);
+            if kind == 0 {
+                continue;
+            }
+            let stream = if slot.stream.load(Ordering::Relaxed) == STREAM_OUTPUT {
+                "输出"
+            } else {
+                "输入"
+            };
+            let elapsed_ms = slot.elapsed_ms.load(Ordering::Relaxed);
+            let len =
+                usize::from(slot.desc_len.load(Ordering::Relaxed)).min(STREAM_ERROR_DESC_BYTES);
+            let bytes: Vec<u8> = slot.desc[..len]
+                .iter()
+                .map(|byte| byte.load(Ordering::Relaxed))
+                .collect();
+            let message = if bytes.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            events.push(StreamErrorEvent {
+                kind: stream_error_kind_name(kind),
+                stream,
+                elapsed_ms,
+                message,
+            });
+        }
+        events.sort_by_key(|event| event.elapsed_ms);
+        events
+    }
+
+    /// Stream-error records dropped because the fixed event log was full.
+    pub fn stream_error_events_dropped(&self) -> u32 {
+        self.shared.stream_error_log.dropped.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> AudioStats {

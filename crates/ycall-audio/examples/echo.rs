@@ -143,6 +143,7 @@ fn run() -> Result<(), String> {
             println!("raw tap 因队列满丢弃的样本数: {}", io.raw_tap_dropped());
         }
     }
+    print_stream_errors(&io);
     Ok(())
 }
 
@@ -461,6 +462,36 @@ fn run_tone(
         writer.finish()?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn print_stream_errors(io: &ycall_audio::AudioIo) {
+    let total = io.stats().stream_errors;
+    let events = io.stream_error_events();
+    let dropped = io.stream_error_events_dropped();
+    if total == 0 {
+        println!("stream_errors: 0（本次没有流错误）");
+        return;
+    }
+    println!(
+        "stream_errors: {}（记录 {} 条，固定日志溢出丢弃 {} 条）：",
+        total,
+        events.len(),
+        dropped
+    );
+    for event in &events {
+        let seconds = event.elapsed_ms as f32 / 1000.0;
+        match &event.message {
+            Some(text) => println!(
+                "  - 第 {:.2} s，{}流，{}：{}",
+                seconds, event.stream, event.kind, text
+            ),
+            None => println!(
+                "  - 第 {:.2} s，{}流，{}（cpal 未提供描述文本）",
+                seconds, event.stream, event.kind
+            ),
+        }
+    }
 }
 
 #[cfg(windows)]

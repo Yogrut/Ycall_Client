@@ -87,6 +87,7 @@ cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --
 - 播放：环形缓冲 6 帧、启动预填 3 帧（目标水位）；输出回调从 ring 取样本，空了补零并记一次 `underrun`。`AudioIo::spawn_ticker` 每约 5 ms 醒一次，**只在水位低于目标时才调用 `tick()` 产一帧写入 ring**（水位驱动，不再用固定 20 ms 自走时钟，避免系统定时器与声卡时钟漂移）。
 - 音频回调硬规则（代码里有注释）：**不分配内存、不加锁、不解码、不联网**；只用预分配缓冲、原子计数和无锁队列。Opus 编解码在编码线程，`Mixer::tick` 在定时线程。
 - 统计 `AudioStats`：捕获帧、采集丢帧、underrun、stream_errors、播放环水位（当前/min/max 帧）、设备名/原生采样率/声道/所走路径、输入/输出 cpal 回调的实际帧数。
+- 流错误明细：cpal 错误回调里只写原子（预分配的 16 槽固定日志：`ErrorKind` 编码、输入/输出、毫秒时间、`cpal::Error::message()` 描述文本最多 256 字节），回调外由 `AudioIo::stream_error_events()` 解码；echo 结束时逐条打印“第几秒 / 哪条流 / ErrorKind / 描述文本”。cpal 0.18 用 `ErrorKind` 取代了旧版 `StreamError`（旧 `BackendSpecific` 对应 `BackendError` + `message()`）。
 
 ### echo 示例（**请戴耳机！** 外放会啸叫）
 
