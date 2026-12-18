@@ -317,7 +317,7 @@ impl AudioIo {
             let rate = pick.config.sample_rate();
             let channels = pick.config.channels();
             let format = pick.config.sample_format();
-            let pipeline = CapturePipeline::new(rate, channels)?;
+            let pipeline = CapturePipeline::with_options(rate, channels, config.capture_highpass)?;
             input_delay_frames = pipeline.resampler_delay_frames();
             let mut route = pick.route;
             if input_delay_frames > 0 {

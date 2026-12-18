@@ -82,7 +82,8 @@ cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --
 
 - 使用 cpal 0.18.2（WASAPI 共享模式）打开默认输入/输出设备；内部统一为 48 kHz 单声道 i16、20 ms（960 采样）帧。
 - **设备路径**：先查 `supported_input_configs` / `supported_output_configs` 里是否直接支持 48000 Hz（单声道优先），有就请求该配置（不建重采样器）；没有就用默认配置 + **rubato 5.1.1 `Fft`**（固定比例）在回调里重采样（44100/96000 等）。
-- 采集回调：声道平均 → 采样格式转换 →（必要时）重采样 → 960 帧 → 无锁有界队列（容量 10 帧；满了丢最旧的并计数）。编码线程从队列取帧。
+- 采集回调：声道平均 → 采样格式转换 →（必要时）重采样 → **80 Hz 二阶 Butterworth 高通**（直流/次声阻断）→ 960 帧 → 无锁有界队列（容量 10 帧；满了丢最旧的并计数）。编码线程从队列取帧。
+- 高通滤波器（`filter.rs`，RBJ 双二阶、Q=1/√2，f64 系数与状态，Direct Form II Transposed）在 `CapturePipeline` 创建时建好，逐样本处理不分配、不加锁；麦克风刚打开时的数秒 DC/次声瞬态（RMS 最高约 0.3）会被压掉，1 kHz 衰减约 0.000 dB。可用 `echo --no-highpass` 关闭做对比。
 - 播放：环形缓冲 6 帧、启动预填 3 帧（目标水位）；输出回调从 ring 取样本，空了补零并记一次 `underrun`。`AudioIo::spawn_ticker` 每约 5 ms 醒一次，**只在水位低于目标时才调用 `tick()` 产一帧写入 ring**（水位驱动，不再用固定 20 ms 自走时钟，避免系统定时器与声卡时钟漂移）。
 - 音频回调硬规则（代码里有注释）：**不分配内存、不加锁、不解码、不联网**；只用预分配缓冲、原子计数和无锁队列。Opus 编解码在编码线程，`Mixer::tick` 在定时线程。
 - 统计 `AudioStats`：捕获帧、采集丢帧、underrun、stream_errors、播放环水位（当前/min/max 帧）、设备名/原生采样率/声道/所走路径、输入/输出 cpal 回调的实际帧数。
@@ -101,7 +102,8 @@ cargo run -p ycall-audio --example echo -- --seconds 10
 | 参数 | 输出 | 内容 |
 |---|---|---|
 | `--dump-raw` | `raw.wav` | 采集回调的原始样本，f32 交错（原生采样率/声道） |
-| `--dump-48k` | `capture48k.wav` | 重采样并混成单声道后的 48 kHz 单声道（编码前） |
+| `--dump-48k` | `capture48k.wav` | 重采样并混成单声道、再过 80 Hz 高通后的 48 kHz 单声道（编码前） |
 | `--dump-decoded` | `decoded.wav` | Opus 解码后、进播放环前的 PCM |
 | `--tone` | — | 不用麦克风：只开输出流，由水位 ticker 直接向播放路径送 440 Hz 正弦（不能与 `--dump-raw/--dump-48k` 同用） |
 | `--no-opus` | — | 旁路编解码：采集 PCM 直接送播放（此时 `decoded.wav` 与 `capture48k.wav` 逐样本相同） |
+| `--no-highpass` | — | 关闭采集管线的 80 Hz 直流阻断高通（做滤波前后 A/B 对比；`raw.wav` 始终是滤波前的原始回调样本） |

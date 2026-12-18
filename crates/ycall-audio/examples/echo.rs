@@ -14,6 +14,7 @@
 //!   --dump-decoded   write decoded PCM just before the playback ring     → decoded.wav
 //!   --tone           do not use the microphone: send a 440 Hz sine into playback
 //!   --no-opus        bypass Opus: captured PCM goes straight to playback
+//!   --no-highpass    disable the 80 Hz DC-blocking high-pass (A/B comparison)
 //!   --out-dir DIR    directory for the WAV dumps (default: current directory)
 //!
 //! Audio callbacks never allocate, lock, decode or touch the network; Opus
@@ -52,6 +53,7 @@ fn run() -> Result<(), String> {
 
     let config = AudioConfig {
         raw_capture_tap: args.dump_raw && !args.tone,
+        capture_highpass: !args.no_highpass,
         ..AudioConfig::default()
     };
     let io = Arc::new(if args.tone {
@@ -85,6 +87,14 @@ fn run() -> Result<(), String> {
     if args.no_opus {
         println!("模式: --no-opus（旁路 Opus：采集 PCM 直接送播放）");
     }
+    println!(
+        "采集高通: {}",
+        if args.no_highpass {
+            "关闭（--no-highpass）"
+        } else {
+            "开：80 Hz 二阶 Butterworth 高通（直流/次声阻断）"
+        }
+    );
     if args.dump_raw && !args.tone {
         println!(
             "诊断输出 raw.wav → {}",
@@ -145,6 +155,7 @@ struct Args {
     dump_decoded: bool,
     tone: bool,
     no_opus: bool,
+    no_highpass: bool,
     out_dir: std::path::PathBuf,
 }
 
@@ -157,6 +168,7 @@ fn parse_args() -> Result<Args, String> {
         dump_decoded: false,
         tone: false,
         no_opus: false,
+        no_highpass: false,
         out_dir: std::path::PathBuf::from("."),
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -182,9 +194,10 @@ fn parse_args() -> Result<Args, String> {
             "--dump-decoded" => args.dump_decoded = true,
             "--tone" => args.tone = true,
             "--no-opus" => args.no_opus = true,
+            "--no-highpass" => args.no_highpass = true,
             "--help" | "-h" => {
                 println!(
-                    "用法: echo [--seconds N] [--tone] [--no-opus] [--dump-raw] [--dump-48k] [--dump-decoded] [--out-dir DIR]"
+                    "用法: echo [--seconds N] [--tone] [--no-opus] [--no-highpass] [--dump-raw] [--dump-48k] [--dump-decoded] [--out-dir DIR]"
                 );
                 std::process::exit(0);
             }

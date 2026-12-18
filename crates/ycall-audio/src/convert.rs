@@ -7,6 +7,7 @@
 //! instances are created in `new()` before the stream starts; `process`/`fill`
 //! only touch those preallocated buffers and atomic-free state.
 
+use crate::filter::HighpassFilter;
 use crate::ring::PlaybackRing;
 use crate::{FRAME_SAMPLES, TARGET_RATE};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -270,18 +271,28 @@ impl MonoResampler {
 }
 
 /// Capture callback pipeline: interleaved native samples → mono f32 →
-/// (rubato resample when native rate != 48 kHz) → 48 kHz i16 → 960-sample frames.
+/// (rubato resample when native rate != 48 kHz) → 80 Hz high-pass (DC block) →
+/// 48 kHz i16 → 960-sample frames.
 ///
 /// All buffers are allocated in `new`; `process` is allocation-free.
 pub struct CapturePipeline {
     channels: usize,
     resampler: Option<MonoResampler>,
+    highpass: Option<HighpassFilter>,
     frame: [i16; FRAME_SAMPLES],
     frame_len: usize,
 }
 
 impl CapturePipeline {
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self, String> {
+        Self::with_options(sample_rate, channels, true)
+    }
+
+    /// Like `new`, with an explicit switch for the 80 Hz DC-blocking high-pass
+    /// (`echo --no-highpass` uses `false` for an A/B comparison). The filter
+    /// state is created here, before the stream starts; `process` never
+    /// allocates or locks.
+    pub fn with_options(sample_rate: u32, channels: u16, highpass: bool) -> Result<Self, String> {
         let channels = channels.max(1) as usize;
         let resampler = if sample_rate == TARGET_RATE {
             None
@@ -295,6 +306,7 @@ impl CapturePipeline {
         Ok(Self {
             channels,
             resampler,
+            highpass: highpass.then(HighpassFilter::for_pipeline),
             frame: [0i16; FRAME_SAMPLES],
             frame_len: 0,
         })
@@ -302,6 +314,10 @@ impl CapturePipeline {
 
     pub fn is_resampling(&self) -> bool {
         self.resampler.is_some()
+    }
+
+    pub fn highpass_enabled(&self) -> bool {
+        self.highpass.is_some()
     }
 
     /// Resampler delay in 48 kHz output frames (0 when not resampling).
@@ -328,6 +344,10 @@ impl CapturePipeline {
             if let Some(resampler) = self.resampler.as_mut() {
                 resampler.push_sample(mono);
                 while let Some(sample) = resampler.pop_sample() {
+                    let sample = match self.highpass.as_mut() {
+                        Some(filter) => filter.process(sample),
+                        None => sample,
+                    };
                     push_frame_sample(
                         &mut self.frame,
                         &mut self.frame_len,
@@ -336,10 +356,14 @@ impl CapturePipeline {
                     );
                 }
             } else {
+                let sample = match self.highpass.as_mut() {
+                    Some(filter) => filter.process(mono),
+                    None => mono,
+                };
                 push_frame_sample(
                     &mut self.frame,
                     &mut self.frame_len,
-                    f32_to_i16(mono),
+                    f32_to_i16(sample),
                     &mut emit,
                 );
             }
@@ -575,8 +599,10 @@ mod tests {
 
     #[test]
     fn capture_pipeline_48k_assembles_960_sample_frames_from_arbitrary_chunks() {
-        let mut pipeline = CapturePipeline::new(48000, 1).unwrap();
+        // Filter bypassed so the raw sample conversion can be checked exactly.
+        let mut pipeline = CapturePipeline::with_options(48000, 1, false).unwrap();
         assert!(!pipeline.is_resampling());
+        assert!(!pipeline.highpass_enabled());
         assert_eq!(pipeline.resampler_delay_frames(), 0);
 
         let input: Vec<f32> = (0..1000).map(|i| ((i % 7) as f32 - 3.0) / 8.0).collect();
@@ -718,76 +744,122 @@ mod tests {
         // Real callback chunk sizes observed on the Windows devices (frames per
         // callback, stereo): 448, 100, 441, 1000. Cycle them repeatedly.
         let pattern = [448usize, 100, 441, 1000];
-        for rate in [44_100u32, 96_000, 48_000] {
-            let total_frames: usize = pattern.iter().sum::<usize>() * 20;
-            let mut interleaved = Vec::with_capacity(total_frames * 2);
-            for i in 0..total_frames {
-                let t = i as f32 / rate as f32;
-                let sample = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
-                interleaved.push(sample); // left
-                interleaved.push(sample); // right (downmix average stays the same)
-            }
-
-            // Reference: the whole signal fed in a single call.
-            let mut whole = CapturePipeline::new(rate, 2).unwrap();
-            let mut whole_out = Vec::new();
-            whole.process(&interleaved, |frame| whole_out.push(frame));
-
-            // Same signal fed in realistic callback-sized chunks.
-            let mut chunked = CapturePipeline::new(rate, 2).unwrap();
-            let mut chunked_out = Vec::new();
-            let mut pos = 0usize;
-            let mut chunk_index = 0usize;
-            while pos < total_frames {
-                let frames = pattern[chunk_index % pattern.len()].min(total_frames - pos);
-                chunked.process(&interleaved[pos * 2..(pos + frames) * 2], |frame| {
-                    chunked_out.push(frame)
-                });
-                pos += frames;
-                chunk_index += 1;
-            }
-            assert!(!whole_out.is_empty(), "rate {rate}: no output frames");
-            assert_eq!(
-                chunked_out, whole_out,
-                "rate {rate}: chunked output differs from one-shot output"
-            );
-
-            // Second difference over every steady-state output sample (including
-            // across frame boundaries). A chunk-boundary discontinuity would be
-            // a huge spike. The first `output_delay` output frames are the FFT
-            // resampler's startup transient (silence → tone step, e.g. 320
-            // frames at 44.1k), so the spike check starts after that delay.
-            let samples: Vec<f32> = whole_out
-                .iter()
-                .flat_map(|frame| frame.iter().map(|&s| f32::from(s)))
-                .collect();
-            let skip = whole.resampler_delay_frames() + 32;
-            let steady = &samples[skip.min(samples.len())..];
-            let mut max_d2 = 0.0f32;
-            let mut max_at = 0usize;
-            for (index, window) in steady.windows(3).enumerate() {
-                let d2 = (window[2] - 2.0 * window[1] + window[0]).abs();
-                if d2 > max_d2 {
-                    max_d2 = d2;
-                    max_at = index + 1;
+        // Both with the 80 Hz DC-blocking high-pass on (default) and bypassed.
+        for highpass in [true, false] {
+            for rate in [44_100u32, 96_000, 48_000] {
+                let total_frames: usize = pattern.iter().sum::<usize>() * 20;
+                let mut interleaved = Vec::with_capacity(total_frames * 2);
+                for i in 0..total_frames {
+                    let t = i as f32 / rate as f32;
+                    let sample = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+                    interleaved.push(sample); // left
+                    interleaved.push(sample); // right (downmix average stays the same)
                 }
+
+                // Reference: the whole signal fed in a single call.
+                let mut whole = CapturePipeline::with_options(rate, 2, highpass).unwrap();
+                assert_eq!(whole.highpass_enabled(), highpass);
+                let mut whole_out = Vec::new();
+                whole.process(&interleaved, |frame| whole_out.push(frame));
+
+                // Same signal fed in realistic callback-sized chunks.
+                let mut chunked = CapturePipeline::with_options(rate, 2, highpass).unwrap();
+                let mut chunked_out = Vec::new();
+                let mut pos = 0usize;
+                let mut chunk_index = 0usize;
+                while pos < total_frames {
+                    let frames = pattern[chunk_index % pattern.len()].min(total_frames - pos);
+                    chunked.process(&interleaved[pos * 2..(pos + frames) * 2], |frame| {
+                        chunked_out.push(frame)
+                    });
+                    pos += frames;
+                    chunk_index += 1;
+                }
+                assert!(!whole_out.is_empty(), "rate {rate}: no output frames");
+                assert_eq!(
+                    chunked_out, whole_out,
+                    "rate {rate} highpass {highpass}: chunked output differs from one-shot output"
+                );
+
+                // Second difference over every steady-state output sample
+                // (including across frame boundaries). A chunk-boundary
+                // discontinuity would be a huge spike. The first
+                // `output_delay` output frames are the FFT resampler's startup
+                // transient (silence → tone step, e.g. 320 frames at 44.1k);
+                // the high-pass adds its own short step response after that, so
+                // the steady-state window starts a bit later when it is on.
+                let samples: Vec<f32> = whole_out
+                    .iter()
+                    .flat_map(|frame| frame.iter().map(|&s| f32::from(s)))
+                    .collect();
+                let skip = whole.resampler_delay_frames() + if highpass { 2_600 } else { 32 };
+                let steady = &samples[skip.min(samples.len())..];
+                let mut max_d2 = 0.0f32;
+                let mut max_at = 0usize;
+                for (index, window) in steady.windows(3).enumerate() {
+                    let d2 = (window[2] - 2.0 * window[1] + window[0]).abs();
+                    if d2 > max_d2 {
+                        max_d2 = d2;
+                        max_at = index + 1;
+                    }
+                }
+                if max_d2 > 1500.0 {
+                    let lo = max_at.saturating_sub(6);
+                    let hi = (max_at + 7).min(steady.len());
+                    eprintln!("  spike at steady sample {max_at}: {:?}", &steady[lo..hi]);
+                }
+                eprintln!(
+                    "capture determinism rate {rate} highpass {highpass}: {} frames, {} samples, max |d2| = {max_d2}",
+                    whole_out.len(),
+                    samples.len()
+                );
+                // 1 kHz at amplitude 0.5 has |Δ²| ≈ A ω² ≈ 280 i16 units.
+                // Generous headroom, but any chunk-boundary jump would be far
+                // larger.
+                assert!(
+                    max_d2 < 2000.0,
+                    "rate {rate}: second-difference spike {max_d2}"
+                );
             }
-            if max_d2 > 1500.0 {
-                let lo = max_at.saturating_sub(6);
-                let hi = (max_at + 7).min(steady.len());
-                eprintln!("  spike at steady sample {max_at}: {:?}", &steady[lo..hi]);
-            }
-            eprintln!(
-                "capture determinism rate {rate}: {} frames, {} samples, max |d2| = {max_d2}",
-                whole_out.len(),
-                samples.len()
-            );
-            // 1 kHz at amplitude 0.5 has |Δ²| ≈ A ω² ≈ 280 i16 units. Generous
-            // headroom, but any chunk-boundary jump would be far larger.
-            assert!(
-                max_d2 < 2000.0,
-                "rate {rate}: second-difference spike {max_d2}"
-            );
         }
+    }
+
+    #[test]
+    fn capture_pipeline_highpass_is_on_by_default_and_blocks_dc() {
+        // A constant 0.3 after the mono mix: with the default high-pass the
+        // steady output is ~0; with high-pass disabled the DC stays.
+        let rate = 48_000usize;
+        let total = rate * 2;
+        let input: Vec<f32> = vec![0.3; total];
+
+        let mut filtered = CapturePipeline::new(rate as u32, 1).unwrap();
+        assert!(filtered.highpass_enabled());
+        let mut frames = Vec::new();
+        filtered.process(&input, |frame| frames.push(frame));
+        let flat: Vec<f32> = frames
+            .iter()
+            .flat_map(|frame| frame.iter().map(|&s| f32::from(s) / 32768.0))
+            .collect();
+        let tail = &flat[flat.len() - rate / 2..];
+        let filtered_mean = tail.iter().sum::<f32>() / tail.len() as f32;
+        assert!(
+            filtered_mean.abs() < 0.001,
+            "DC tail mean after high-pass {filtered_mean}"
+        );
+
+        let mut raw = CapturePipeline::with_options(rate as u32, 1, false).unwrap();
+        assert!(!raw.highpass_enabled());
+        let mut raw_frames = Vec::new();
+        raw.process(&input, |frame| raw_frames.push(frame));
+        let raw_flat: Vec<f32> = raw_frames
+            .iter()
+            .flat_map(|frame| frame.iter().map(|&s| f32::from(s) / 32768.0))
+            .collect();
+        let raw_tail = &raw_flat[raw_flat.len() - rate / 2..];
+        let raw_mean = raw_tail.iter().sum::<f32>() / raw_tail.len() as f32;
+        assert!(
+            (raw_mean - 0.3).abs() < 0.01,
+            "bypassed DC mean shrank unexpectedly: {raw_mean}"
+        );
     }
 }

@@ -25,6 +25,10 @@ pub struct AudioConfig {
     /// lock-free queue that `AudioIo::drain_raw_f32` can drain. Off by default;
     /// the callback only does one preallocated `ArrayQueue::push` per sample.
     pub raw_capture_tap: bool,
+    /// Enable the 80 Hz second-order Butterworth high-pass (DC / infrasonic
+    /// blocker) in the capture pipeline. On by default; `echo --no-highpass`
+    /// turns it off for comparison.
+    pub capture_highpass: bool,
 }
 
 impl Default for AudioConfig {
@@ -35,6 +39,7 @@ impl Default for AudioConfig {
             target_level_frames: 3,
             ticker_poll_ms: 5,
             raw_capture_tap: false,
+            capture_highpass: true,
         }
     }
 }
