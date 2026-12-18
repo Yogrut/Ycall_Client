@@ -15,7 +15,7 @@ pub const TARGET_RATE: u32 = 48_000;
 pub use convert::{CapturePipeline, PlaybackPipeline};
 pub use filter::HighpassFilter;
 pub use ring::{CaptureQueue, PlaybackRing};
-pub use stats::{AudioConfig, AudioStats, DeviceInfo};
+pub use stats::{AudioConfig, AudioStats, CallbackTimingStats, DeviceInfo};
 
 #[cfg(windows)]
 mod backend;

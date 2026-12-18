@@ -143,6 +143,7 @@ fn run() -> Result<(), String> {
             println!("raw tap 因队列满丢弃的样本数: {}", io.raw_tap_dropped());
         }
     }
+    print_callback_timing(&io);
     print_stream_errors(&io);
     Ok(())
 }
@@ -462,6 +463,55 @@ fn run_tone(
         writer.finish()?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn print_callback_timing(io: &ycall_audio::AudioIo) {
+    let stats = io.stats();
+    let input_rate = io
+        .input_info()
+        .map_or(48_000, |info| info.sample_rate.max(1));
+    let output_rate = io
+        .output_info()
+        .map_or(48_000, |info| info.sample_rate.max(1));
+    let rows = [
+        (
+            "输入",
+            stats.input_callback_timing,
+            input_rate,
+            stats.input_callback_frames_min,
+            stats.input_callback_frames_max,
+        ),
+        (
+            "输出",
+            stats.output_callback_timing,
+            output_rate,
+            stats.output_callback_frames_min,
+            stats.output_callback_frames_max,
+        ),
+    ];
+    for (label, timing, rate, frames_min, frames_max) in rows {
+        if timing.count == 0 {
+            println!("{label}回调耗时: 无回调");
+            continue;
+        }
+        let avg_ms = timing.avg_ns() as f64 / 1_000_000.0;
+        let max_ms = timing.max_ns as f64 / 1_000_000.0;
+        let buffer_min_ms = frames_min as f64 / rate as f64 * 1000.0;
+        let buffer_max_ms = frames_max as f64 / rate as f64 * 1000.0;
+        println!(
+            "{label}回调耗时: 次数 {}，平均 {:.3} ms，最大 {:.3} ms，超过缓冲一半 {} / {} 次（单次缓冲 {}–{} 帧 = {:.2}–{:.2} ms）",
+            timing.count,
+            avg_ms,
+            max_ms,
+            timing.over_half_count,
+            timing.count,
+            frames_min,
+            frames_max,
+            buffer_min_ms,
+            buffer_max_ms
+        );
+    }
 }
 
 #[cfg(windows)]

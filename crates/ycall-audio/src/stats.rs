@@ -73,4 +73,29 @@ pub struct AudioStats {
     pub output_callback_frames_last: u32,
     pub output_callback_frames_min: u32,
     pub output_callback_frames_max: u32,
+    /// Processing time measured around the body of each capture data callback.
+    pub input_callback_timing: CallbackTimingStats,
+    /// Processing time measured around the body of each playback data callback.
+    pub output_callback_timing: CallbackTimingStats,
+}
+
+/// Per-callback processing-time counters (measured inside the cpal data
+/// callbacks with `Instant::now()` and atomics only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallbackTimingStats {
+    /// Number of callbacks recorded.
+    pub count: u64,
+    /// Sum of all callback durations in nanoseconds (average = total_ns / count).
+    pub total_ns: u64,
+    /// Longest single callback in nanoseconds.
+    pub max_ns: u64,
+    /// Callbacks whose duration exceeded half of their own buffer duration
+    /// (`frames / sample_rate / 2`).
+    pub over_half_count: u64,
+}
+
+impl CallbackTimingStats {
+    pub fn avg_ns(&self) -> u64 {
+        self.total_ns.checked_div(self.count).unwrap_or(0)
+    }
 }

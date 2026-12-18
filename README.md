@@ -88,6 +88,8 @@ cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --
 - 音频回调硬规则（代码里有注释）：**不分配内存、不加锁、不解码、不联网**；只用预分配缓冲、原子计数和无锁队列。Opus 编解码在编码线程，`Mixer::tick` 在定时线程。
 - 统计 `AudioStats`：捕获帧、采集丢帧、underrun、stream_errors、播放环水位（当前/min/max 帧）、设备名/原生采样率/声道/所走路径、输入/输出 cpal 回调的实际帧数。
 - 流错误明细：cpal 错误回调里只写原子（预分配的 16 槽固定日志：`ErrorKind` 编码、输入/输出、毫秒时间、`cpal::Error::message()` 描述文本最多 256 字节），回调外由 `AudioIo::stream_error_events()` 解码；echo 结束时逐条打印“第几秒 / 哪条流 / ErrorKind / 描述文本”。cpal 0.18 用 `ErrorKind` 取代了旧版 `StreamError`（旧 `BackendSpecific` 对应 `BackendError` + `message()`）。
+- 回调耗时统计：每个数据回调首尾各 `Instant::now()`，原子记录次数、总耗时、最大耗时、以及耗时超过**该次回调自身缓冲时长一半**（`帧数 / 采样率 / 2`）的次数；`AudioStats.input_callback_timing` / `output_callback_timing`，echo 结束时打印平均/最大 ms 与超半次数。回调内不分配、不加锁。
+- 根 `Cargo.toml` 设了 `[profile.dev.package."*"] opt-level = 3`：调试构建里依赖（rubato、opus、cpal 等）也按 O3 编译，自身 crate 仍是 debug；用 release 跑音频测试更接近实际。
 
 ### echo 示例（**请戴耳机！** 外放会啸叫）
 

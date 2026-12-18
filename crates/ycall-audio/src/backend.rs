@@ -9,7 +9,7 @@
 use crate::FRAME_SAMPLES;
 use crate::convert::{CapturePipeline, F32ToSample, PlaybackPipeline, SampleToF32};
 use crate::ring::{CaptureQueue, PlaybackRing, ticker_pull_budget};
-use crate::stats::{AudioConfig, AudioStats, DeviceInfo};
+use crate::stats::{AudioConfig, AudioStats, CallbackTimingStats, DeviceInfo};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig, SupportedStreamConfig};
 use crossbeam_queue::ArrayQueue;
@@ -24,6 +24,8 @@ struct Shared {
     raw_tap: Option<RawTap>,
     stream_errors: AtomicU64,
     stream_error_log: StreamErrorLog,
+    in_timing: CallbackTiming,
+    out_timing: CallbackTiming,
     started: Instant,
     in_cb_last: AtomicU32,
     in_cb_min: AtomicU32,
@@ -56,6 +58,8 @@ impl Shared {
             raw_tap,
             stream_errors: AtomicU64::new(0),
             stream_error_log: StreamErrorLog::new(),
+            in_timing: CallbackTiming::new(),
+            out_timing: CallbackTiming::new(),
             started: Instant::now(),
             in_cb_last: AtomicU32::new(0),
             in_cb_min: AtomicU32::new(u32::MAX),
@@ -193,6 +197,47 @@ fn record_callback_frames(last: &AtomicU32, min: &AtomicU32, max: &AtomicU32, fr
     max.fetch_max(frames, Ordering::Relaxed);
 }
 
+/// Per-callback processing time measured inside the cpal data callbacks.
+/// Only atomics: no allocation, no locks.
+struct CallbackTiming {
+    count: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+    over_half_count: AtomicU64,
+}
+
+impl CallbackTiming {
+    fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            total_ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+            over_half_count: AtomicU64::new(0),
+        }
+    }
+
+    /// `half_buffer_ns` is half of *this* callback's own buffer duration:
+    /// `frames / sample_rate / 2`.
+    #[inline]
+    fn record(&self, elapsed_ns: u64, half_buffer_ns: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.max_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+        if elapsed_ns > half_buffer_ns {
+            self.over_half_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> CallbackTimingStats {
+        CallbackTimingStats {
+            count: self.count.load(Ordering::Relaxed),
+            total_ns: self.total_ns.load(Ordering::Relaxed),
+            max_ns: self.max_ns.load(Ordering::Relaxed),
+            over_half_count: self.over_half_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
 fn min_or_zero(value: u32) -> u32 {
     if value == u32::MAX { 0 } else { value }
 }
@@ -278,17 +323,20 @@ where
 {
     let error_shared = shared.clone();
     let channel_count = channels.max(1) as usize;
+    let sample_rate = config.sample_rate;
     device
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let callback_start = Instant::now();
                 // HARD RULE: audio callback — no allocation, no locks, no
                 // decoding, no network. Only preallocated state and atomics.
+                let callback_frames = (data.len() / channel_count) as u32;
                 record_callback_frames(
                     &shared.in_cb_last,
                     &shared.in_cb_min,
                     &shared.in_cb_max,
-                    (data.len() / channel_count) as u32,
+                    callback_frames,
                 );
                 if let Some(tap) = &shared.raw_tap {
                     // Diagnostic tap only: lock-free push of the raw callback
@@ -300,6 +348,12 @@ where
                     }
                 }
                 pipeline.process(data, |frame| shared.capture.push_frame(frame));
+                // Callback processing time vs this callback's own buffer
+                // duration (frames / sample_rate); atomics only.
+                let elapsed_ns = callback_start.elapsed().as_nanos() as u64;
+                let half_buffer_ns =
+                    u64::from(callback_frames) * 1_000_000_000 / (2 * u64::from(sample_rate));
+                shared.in_timing.record(elapsed_ns, half_buffer_ns);
             },
             move |error: cpal::Error| {
                 // cpal error callback: atomics only, no allocation. The error
@@ -352,21 +406,28 @@ where
 {
     let error_shared = shared.clone();
     let channel_count = channels.max(1) as usize;
+    let sample_rate = config.sample_rate;
     device
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let callback_start = Instant::now();
                 // HARD RULE: audio callback — no allocation, no locks, no
                 // decoding, no network. Only preallocated state and atomics.
+                let callback_frames = (data.len() / channel_count) as u32;
                 record_callback_frames(
                     &shared.out_cb_last,
                     &shared.out_cb_min,
                     &shared.out_cb_max,
-                    (data.len() / channel_count) as u32,
+                    callback_frames,
                 );
                 if pipeline.fill(data, &shared.playback) {
                     shared.playback.note_underrun();
                 }
+                let elapsed_ns = callback_start.elapsed().as_nanos() as u64;
+                let half_buffer_ns =
+                    u64::from(callback_frames) * 1_000_000_000 / (2 * u64::from(sample_rate));
+                shared.out_timing.record(elapsed_ns, half_buffer_ns);
             },
             move |error: cpal::Error| {
                 // cpal error callback: atomics only, no allocation (see input).
@@ -689,6 +750,8 @@ impl AudioIo {
             output_callback_frames_last: self.shared.out_cb_last.load(Ordering::Relaxed),
             output_callback_frames_min: min_or_zero(self.shared.out_cb_min.load(Ordering::Relaxed)),
             output_callback_frames_max: self.shared.out_cb_max.load(Ordering::Relaxed),
+            input_callback_timing: self.shared.in_timing.snapshot(),
+            output_callback_timing: self.shared.out_timing.snapshot(),
         }
     }
 
