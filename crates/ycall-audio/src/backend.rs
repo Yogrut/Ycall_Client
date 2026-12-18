@@ -36,6 +36,8 @@ struct Shared {
     out_cb_last: AtomicU32,
     out_cb_min: AtomicU32,
     out_cb_max: AtomicU32,
+    in_cb_count: AtomicU64,
+    out_cb_count: AtomicU64,
 }
 
 /// Diagnostic tap for `--dump-raw`: raw interleaved callback samples as f32.
@@ -71,6 +73,8 @@ impl Shared {
             out_cb_last: AtomicU32::new(0),
             out_cb_min: AtomicU32::new(u32::MAX),
             out_cb_max: AtomicU32::new(0),
+            in_cb_count: AtomicU64::new(0),
+            out_cb_count: AtomicU64::new(0),
         }
     }
 }
@@ -417,6 +421,7 @@ where
                 // HARD RULE: audio callback — no allocation, no locks, no
                 // decoding, no network. Only preallocated state and atomics.
                 let callback_frames = (data.len() / channel_count) as u32;
+                shared.in_cb_count.fetch_add(1, Ordering::Relaxed);
                 record_callback_frames(
                     &shared.in_cb_last,
                     &shared.in_cb_min,
@@ -500,6 +505,7 @@ where
                 // HARD RULE: audio callback — no allocation, no locks, no
                 // decoding, no network. Only preallocated state and atomics.
                 let callback_frames = (data.len() / channel_count) as u32;
+                shared.out_cb_count.fetch_add(1, Ordering::Relaxed);
                 record_callback_frames(
                     &shared.out_cb_last,
                     &shared.out_cb_min,
@@ -556,6 +562,93 @@ impl Drop for TickerHandle {
     }
 }
 
+/// Enumerate the default host's input/output device names (in cpal order).
+pub fn list_devices() -> crate::devices::DeviceList {
+    let host = cpal::default_host();
+    let inputs = host
+        .input_devices()
+        .map(|iter| iter.map(|device| device.to_string()).collect())
+        .unwrap_or_default();
+    let outputs = host
+        .output_devices()
+        .map(|iter| iter.map(|device| device.to_string()).collect())
+        .unwrap_or_default();
+    crate::devices::DeviceList { inputs, outputs }
+}
+
+/// Resolve the input device: by exact name if requested and found, else the
+/// default input device (with a warning when a requested name was missing).
+fn select_input_device(
+    host: &cpal::platform::Host,
+    requested: Option<&str>,
+) -> Result<(cpal::platform::Device, Option<String>), String> {
+    let requested = requested.map(str::trim).filter(|name| !name.is_empty());
+    let devices: Vec<cpal::platform::Device> = host
+        .input_devices()
+        .map(|iter| iter.collect())
+        .unwrap_or_default();
+    let names: Vec<String> = devices.iter().map(|device| device.to_string()).collect();
+    if let Some(index) = crate::devices::resolve_device_index(&names, requested) {
+        return Ok((
+            devices.into_iter().nth(index).expect("index in range"),
+            None,
+        ));
+    }
+    let Some(default_device) = host.default_input_device() else {
+        return Err(match requested {
+            Some(name) => format!("找不到输入设备 \"{name}\"，也没有默认输入设备"),
+            None => "找不到默认输入设备".to_owned(),
+        });
+    };
+    let warning = requested.map(|name| {
+        format!(
+            "找不到输入设备 \"{name}\"，回退默认输入设备 \"{default_device}\"；可用输入设备: {}",
+            if names.is_empty() {
+                "（无）".to_owned()
+            } else {
+                names.join("、")
+            }
+        )
+    });
+    Ok((default_device, warning))
+}
+
+/// Same as `select_input_device`, for the output side.
+fn select_output_device(
+    host: &cpal::platform::Host,
+    requested: Option<&str>,
+) -> Result<(cpal::platform::Device, Option<String>), String> {
+    let requested = requested.map(str::trim).filter(|name| !name.is_empty());
+    let devices: Vec<cpal::platform::Device> = host
+        .output_devices()
+        .map(|iter| iter.collect())
+        .unwrap_or_default();
+    let names: Vec<String> = devices.iter().map(|device| device.to_string()).collect();
+    if let Some(index) = crate::devices::resolve_device_index(&names, requested) {
+        return Ok((
+            devices.into_iter().nth(index).expect("index in range"),
+            None,
+        ));
+    }
+    let Some(default_device) = host.default_output_device() else {
+        return Err(match requested {
+            Some(name) => format!("找不到输出设备 \"{name}\"，也没有默认输出设备"),
+            None => "找不到默认输出设备".to_owned(),
+        });
+    };
+    let warning = requested.map(|name| {
+        format!(
+            "找不到输出设备 \"{name}\"，回退默认输出设备 \"{default_device}\"；可用输出设备: {}",
+            if names.is_empty() {
+                "（无）".to_owned()
+            } else {
+                names.join("、")
+            }
+        )
+    });
+    Ok((default_device, warning))
+}
+
 /// Captured + playback streams, queues and statistics.
 pub struct AudioIo {
     shared: Arc<Shared>,
@@ -564,6 +657,8 @@ pub struct AudioIo {
     output_info: Option<DeviceInfo>,
     input_config_details: String,
     output_config_details: String,
+    input_device_warning: Option<String>,
+    output_device_warning: Option<String>,
     input_delay_frames: usize,
     output_delay_frames: usize,
     _input_stream: Option<cpal::platform::Stream>,
@@ -600,11 +695,11 @@ impl AudioIo {
         let mut input_info = None;
         let mut input_stream = None;
         let mut input_config_details = String::new();
+        let mut input_device_warning: Option<String> = None;
         let mut input_delay_frames = 0usize;
         if open_input {
-            let device = host
-                .default_input_device()
-                .ok_or_else(|| "找不到默认输入设备".to_owned())?;
+            let (device, warning) = select_input_device(&host, config.input_device.as_deref())?;
+            input_device_warning = warning;
             let name = device.to_string();
             let pick = resolve_config(
                 device.supported_input_configs().map(|iter| iter.collect()),
@@ -645,11 +740,11 @@ impl AudioIo {
         let mut output_info = None;
         let mut output_stream = None;
         let mut output_config_details = String::new();
+        let mut output_device_warning: Option<String> = None;
         let mut output_delay_frames = 0usize;
         if open_output {
-            let device = host
-                .default_output_device()
-                .ok_or_else(|| "找不到默认输出设备".to_owned())?;
+            let (device, warning) = select_output_device(&host, config.output_device.as_deref())?;
+            output_device_warning = warning;
             let name = device.to_string();
             let pick = resolve_config(
                 device.supported_output_configs().map(|iter| iter.collect()),
@@ -694,6 +789,8 @@ impl AudioIo {
             output_info,
             input_config_details,
             output_config_details,
+            input_device_warning,
+            output_device_warning,
             input_delay_frames,
             output_delay_frames,
             _input_stream: input_stream,
@@ -777,6 +874,17 @@ impl AudioIo {
     /// Same as `input_config_details`, for the output stream.
     pub fn output_config_details(&self) -> &str {
         &self.output_config_details
+    }
+
+    /// Fallback warning when a requested input device name was not found and
+    /// the default input device was used instead.
+    pub fn input_device_warning(&self) -> Option<&str> {
+        self.input_device_warning.as_deref()
+    }
+
+    /// Same as `input_device_warning`, for the output side.
+    pub fn output_device_warning(&self) -> Option<&str> {
+        self.output_device_warning.as_deref()
     }
 
     pub fn input_resampler_delay_frames(&self) -> usize {
@@ -892,6 +1000,8 @@ impl AudioIo {
             output_callback_frames_max: self.shared.out_cb_max.load(Ordering::Relaxed),
             input_callback_timing: self.shared.in_timing.snapshot(),
             output_callback_timing: self.shared.out_timing.snapshot(),
+            input_callback_count: self.shared.in_cb_count.load(Ordering::Relaxed),
+            output_callback_count: self.shared.out_cb_count.load(Ordering::Relaxed),
         }
     }
 

@@ -10,7 +10,8 @@ mod session;
 mod wire;
 
 pub use call::{
-    CallAudio, CallAudioStats, CallConfig, CallPhase, CallState, CallStats, CallTicker, VoiceCall,
+    CallAudio, CallAudioStats, CallConfig, CallPhase, CallState, CallStats, CallStreamError,
+    CallTicker, VadConfig, VoiceCall,
 };
 pub use codec::{
     DEFAULT_BITRATE, FRAME_SAMPLES, MAX_OPUS_PAYLOAD, SAMPLE_RATE, VoiceDecoder, VoiceEncoder,

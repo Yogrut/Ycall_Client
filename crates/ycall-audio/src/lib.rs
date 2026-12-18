@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod convert;
+pub mod devices;
 pub mod filter;
 pub mod ring;
 pub mod stats;
@@ -14,6 +15,7 @@ pub const FRAME_SAMPLES: usize = 960;
 pub const TARGET_RATE: u32 = 48_000;
 
 pub use convert::{CapturePipeline, PlaybackPipeline};
+pub use devices::{DeviceList, resolve_device_index};
 pub use filter::HighpassFilter;
 pub use ring::{CaptureQueue, PlaybackRing};
 pub use stats::{AudioConfig, AudioStats, CallbackTimingStats, DeviceInfo};
@@ -21,4 +23,4 @@ pub use stats::{AudioConfig, AudioStats, CallbackTimingStats, DeviceInfo};
 #[cfg(windows)]
 mod backend;
 #[cfg(windows)]
-pub use backend::{AudioIo, TickerHandle};
+pub use backend::{AudioIo, TickerHandle, list_devices};

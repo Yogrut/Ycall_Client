@@ -21,8 +21,8 @@ use ycall_core::{
     bookmark_options, platform,
 };
 use ycall_voice::{
-    CallConfig, CallPhase, FRAME_SAMPLES, FakeAudio, VoiceCall, VoiceDecoder, VoiceEncoder,
-    VoiceSession,
+    AudioFrame, CallConfig, CallPhase, FRAME_SAMPLES, FakeAudio, JitterBuffer, JitterPacket,
+    VoiceCall, VoiceDecoder, VoiceEncoder, VoiceSession,
 };
 
 struct PlainProtection;
@@ -461,4 +461,549 @@ async fn voice_call_audio_mute_deafen_and_stop_over_real_server() {
     feeder_stop.store(true, Ordering::Relaxed);
     let _ = feeder.join();
     session_b.close();
+}
+
+// ---------------------------------------------------------------------------
+// 5b controls: VAD (pre-roll/hangover/new segment), PTT, stream errors,
+// watchdog. All use FakeAudio (no sound card) + the real server.
+// ---------------------------------------------------------------------------
+
+struct Prepared {
+    conn_a: Arc<Connection>,
+    conn_b: Arc<Connection>,
+    identity_a: Identity,
+    identity_b: Identity,
+    server_id: String,
+    slot_a: u16,
+    _server: Server,
+}
+
+async fn join_voice(conn: &Connection) -> String {
+    let welcome = wait_status(conn, "welcome", |s| s.snapshot.is_some()).await;
+    let channel = welcome
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .channels
+        .iter()
+        .find(|channel| channel.kind == ChannelKind::Voice)
+        .expect("a voice channel")
+        .id
+        .clone();
+    if welcome.channel_id() != channel {
+        conn.send(CoreCommand::Join {
+            channel: channel.clone(),
+            password: String::new(),
+        })
+        .unwrap();
+    }
+    wait_status(conn, "join", |s| s.channel_id() == channel).await;
+    channel
+}
+
+async fn prepare_two_clients() -> Prepared {
+    let server = start_server();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("ycall-call-controls-{nanos}"));
+    let (conn_a, identity_a) = connect_client(server.tcp_port, base.join("a"), "alice").await;
+    let (conn_b, identity_b) = connect_client(server.tcp_port, base.join("b"), "bob").await;
+    let channel = join_voice(&conn_a).await;
+    assert_eq!(join_voice(&conn_b).await, channel);
+    let status_a = wait_status(&conn_a, "joined a", |s| s.channel_id() == channel).await;
+    let server_id = status_a.server_id.clone();
+    assert!(!server_id.is_empty());
+    let slot_a = status_a
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .members
+        .iter()
+        .find(|member| member.uid == identity_a.uid)
+        .expect("alice in snapshot")
+        .slot;
+    conn_a
+        .send(CoreCommand::Voice {
+            request: "call-a".into(),
+        })
+        .unwrap();
+    conn_b
+        .send(CoreCommand::Voice {
+            request: "call-b".into(),
+        })
+        .unwrap();
+    Prepared {
+        conn_a,
+        conn_b,
+        identity_a,
+        identity_b,
+        server_id,
+        slot_a,
+        _server: server,
+    }
+}
+
+/// Attach the raw peer B: handshake, controls receive on. Returns its session.
+async fn attach_raw_peer_b(
+    conn_b: &Arc<Connection>,
+    identity_b: &Identity,
+    server_id: &str,
+) -> VoiceSession {
+    let endpoint = wait_status(conn_b, "endpoint b", |s| s.voice_endpoint.is_some())
+        .await
+        .voice_endpoint
+        .unwrap();
+    let session = VoiceSession::connect(&endpoint, identity_b, server_id)
+        .await
+        .expect("voice handshake b");
+    conn_b
+        .send(CoreCommand::Controls {
+            request: "ctl-b".into(),
+            send: true,
+            receive: true,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    session
+}
+
+/// Low-volume 440 Hz frame (amplitude 20 → RMS ≈ 14, below the 60 threshold).
+fn quiet_tone(index: u64) -> [i16; FRAME_SAMPLES] {
+    let mut frame = [0i16; FRAME_SAMPLES];
+    for (i, slot) in frame.iter_mut().enumerate() {
+        let sample = index * FRAME_SAMPLES as u64 + i as u64;
+        let t = sample as f64 / 48_000.0;
+        *slot = (20.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()).round() as i16;
+    }
+    frame
+}
+
+fn rms_of(frame: &[i16; FRAME_SAMPLES]) -> f64 {
+    let sum: f64 = frame
+        .iter()
+        .map(|&sample| {
+            let value = f64::from(sample);
+            value * value
+        })
+        .sum();
+    (sum / FRAME_SAMPLES as f64).sqrt()
+}
+
+async fn recv_frames(session: &VoiceSession, count: usize, timeout: Duration) -> Vec<AudioFrame> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    while out.len() < count {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remain.min(Duration::from_millis(500)), session.recv()).await {
+            Ok(Ok(frame)) => out.push(frame),
+            Ok(Err(error)) => panic!("B recv: {error}"),
+            Err(_) => {}
+        }
+    }
+    out
+}
+
+async fn push_frame(fake: &FakeAudio, frame: [i16; FRAME_SAMPLES]) {
+    fake.push_capture(frame);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn vad_pre_roll_hangover_and_new_speech_segment_over_real_server() {
+    let p = prepare_two_clients().await;
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let call = VoiceCall::start(
+        p.conn_a.clone(),
+        p.identity_a,
+        CallConfig::default(),
+        move || Ok::<FakeAudio, String>(fake_for_call.clone()),
+    )
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+    let session_b = attach_raw_peer_b(&p.conn_b, &p.identity_b, &p.server_id).await;
+
+    // 20 quiet frames (indices 0..=19): VAD closed, nothing is sent.
+    for index in 0..20u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), session_b.recv())
+            .await
+            .is_err(),
+        "VAD must not send packets while the input is quiet"
+    );
+    let quiet_stats = call.stats();
+    assert_eq!(quiet_stats.sent_frames, 0, "no packet for silent frames");
+    assert!(quiet_stats.capture_frames >= 20);
+    assert!(quiet_stats.vad_suppressed_frames >= 15);
+    assert_eq!(quiet_stats.pre_roll_flushed_frames, 0);
+
+    // First loud frame (index 20) opens the gate: pre-roll 17,18,19 then 20.
+    push_frame(&fake, tone_frame(20)).await;
+    let onset = recv_frames(&session_b, 4, Duration::from_secs(2)).await;
+    assert_eq!(
+        onset.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![17, 18, 19, 20],
+        "pre-roll frames then the current frame, contiguous seq"
+    );
+    assert!(onset.iter().all(|f| f.slot == p.slot_a as u8));
+    let mut decoder = VoiceDecoder::new().unwrap();
+    let decoded: Vec<[i16; FRAME_SAMPLES]> = onset
+        .iter()
+        .map(|f| decoder.decode(Some(&f.bytes)).unwrap())
+        .collect();
+    let first_rms = rms_of(&decoded[0]);
+    let last_rms = rms_of(&decoded[3]);
+    assert!(
+        first_rms < 400.0,
+        "first packet should be the low-volume pre-roll frame, rms {first_rms}"
+    );
+    assert!(
+        last_rms > 1500.0,
+        "fourth packet should be the loud speech frame, rms {last_rms}"
+    );
+    assert_eq!(call.stats().pre_roll_flushed_frames, 3);
+
+    // 10 more loud frames (21..=30): sent one per frame, seq contiguous.
+    for index in 21..=30u64 {
+        push_frame(&fake, tone_frame(index)).await;
+    }
+    let more = recv_frames(&session_b, 10, Duration::from_secs(2)).await;
+    assert_eq!(
+        more.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        (21..=30).collect::<Vec<_>>()
+    );
+
+    // 25 quiet frames (31..=55): 15 hangover frames still go out (31..=45).
+    for index in 31..=55u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    let tail = recv_frames(&session_b, 15, Duration::from_secs(2)).await;
+    assert_eq!(
+        tail.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        (31..=45).collect::<Vec<_>>(),
+        "15 hangover frames after the last loud frame"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), session_b.recv())
+            .await
+            .is_err(),
+        "no packets after the hangover expired"
+    );
+
+    // 30 more quiet frames (56..=85, 600 ms) → silence gap; then loud 86.
+    // The last three quiet frames (83,84,85) are the pre-roll of the resume.
+    for index in 56..=85u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), session_b.recv())
+            .await
+            .is_err(),
+        "still silent before the resume"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    push_frame(&fake, tone_frame(86)).await;
+    let resumed = recv_frames(&session_b, 4, Duration::from_secs(2)).await;
+    assert_eq!(
+        resumed.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![83, 84, 85, 86],
+        "resume flushes the last 3 quiet frames then the loud frame"
+    );
+    let mut decoder2 = VoiceDecoder::new().unwrap();
+    let resumed_decoded: Vec<[i16; FRAME_SAMPLES]> = resumed
+        .iter()
+        .map(|f| decoder2.decode(Some(&f.bytes)).unwrap())
+        .collect();
+    assert!(rms_of(&resumed_decoded[0]) < 400.0);
+    assert!(rms_of(&resumed_decoded[3]) > 1500.0);
+    let final_stats = call.stats();
+    assert!(final_stats.pre_roll_flushed_frames >= 6);
+    assert_eq!(final_stats.capture_dropped_frames, 0);
+    assert_eq!(final_stats.underruns, 0);
+
+    // Receiver side: feed the received packets into a JitterBuffer with their
+    // nominal 20 ms arrival spacing, then a >500 ms arrival gap before the
+    // resumed pre-roll packet (seq 83). The receiver must treat the resume as
+    // a NEW SPEECH SEGMENT (gap_reset_ms = 500).
+    let base = Instant::now();
+    let mut jitter = JitterBuffer::new();
+    let push_at = |jitter: &mut JitterBuffer, frame: &AudioFrame, arrival_ms: u64| {
+        jitter.push(
+            JitterPacket {
+                seq: frame.seq,
+                epoch: frame.epoch,
+                ts: frame.ts,
+                opus: frame.bytes.clone(),
+            },
+            base + Duration::from_millis(arrival_ms),
+        );
+    };
+    for frame in onset.iter().chain(more.iter()).chain(tail.iter()) {
+        let arrival_ms = u64::from(frame.seq - 17) * 20; // 17→0 … 45→560
+        push_at(&mut jitter, frame, arrival_ms);
+    }
+    assert_eq!(
+        jitter.stats().new_segments,
+        0,
+        "one continuous speech segment so far"
+    );
+    for frame in &resumed {
+        // 700 ms arrival gap after seq 45 (560 ms), then 20 ms spacing.
+        let arrival_ms = 560 + 700 + u64::from(frame.seq - 83) * 20;
+        push_at(&mut jitter, frame, arrival_ms);
+    }
+    assert!(
+        jitter.stats().new_segments >= 1,
+        "a resume after >500 ms must start a new speech segment"
+    );
+    assert_eq!(jitter.stats().late, 0);
+
+    call.stop();
+    session_b.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn ptt_only_sends_while_pressed_with_release_hold_over_real_server() {
+    let p = prepare_two_clients().await;
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let config = CallConfig {
+        ptt_mode: true,
+        ptt_release_delay_ms: 100,
+        ..CallConfig::default()
+    };
+    let call = VoiceCall::start(p.conn_a.clone(), p.identity_a, config, move || {
+        Ok::<FakeAudio, String>(fake_for_call.clone())
+    })
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+    assert!(call.is_ptt_mode());
+    assert!(!call.is_ptt_pressed());
+    let session_b = attach_raw_peer_b(&p.conn_b, &p.identity_b, &p.server_id).await;
+
+    // Released: 5 quiet frames are buffered, not sent.
+    for index in 0..5u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), session_b.recv())
+            .await
+            .is_err(),
+        "PTT released must not send"
+    );
+    assert_eq!(call.stats().sent_frames, 0);
+    assert!(call.stats().ptt_released_frames >= 4);
+
+    // Press: pre-roll 2,3,4 then current 5 (PTT bypasses VAD; quiet is sent).
+    call.set_ptt(true);
+    assert!(call.is_ptt_pressed());
+    push_frame(&fake, quiet_tone(5)).await;
+    let pressed = recv_frames(&session_b, 4, Duration::from_secs(2)).await;
+    assert_eq!(
+        pressed.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![2, 3, 4, 5]
+    );
+    for index in 6..=7u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    let more = recv_frames(&session_b, 2, Duration::from_secs(2)).await;
+    assert_eq!(
+        more.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![6, 7],
+        "while pressed, every frame is sent"
+    );
+
+    // Release: 5 more frames (100 ms) are still sent, then it stops.
+    call.set_ptt(false);
+    for index in 8..=14u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    let hold = recv_frames(&session_b, 5, Duration::from_secs(2)).await;
+    assert_eq!(
+        hold.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![8, 9, 10, 11, 12],
+        "100 ms release hold = 5 frames"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), session_b.recv())
+            .await
+            .is_err(),
+        "no packets after the release hold"
+    );
+    assert_eq!(call.stats().sent_frames, 4 + 2 + 5);
+
+    // Mute wins over PTT: pressed + muted sends nothing.
+    call.set_ptt(true);
+    call.set_muted(true);
+    push_frame(&fake, quiet_tone(15)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), session_b.recv())
+            .await
+            .is_err(),
+        "mute must override PTT"
+    );
+    call.set_muted(false);
+    push_frame(&fake, quiet_tone(16)).await;
+    let after_mute = recv_frames(&session_b, 4, Duration::from_secs(2)).await;
+    assert_eq!(
+        after_mute.iter().map(|f| f.seq).collect::<Vec<_>>(),
+        vec![13, 14, 15, 16],
+        "unmute flushes the buffered pre-roll then the current frame"
+    );
+
+    call.stop();
+    session_b.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn stream_errors_fail_the_call_with_reason_but_xrun_is_benign() {
+    let p = prepare_two_clients().await;
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let call = VoiceCall::start(
+        p.conn_a.clone(),
+        p.identity_a,
+        CallConfig::default(),
+        move || Ok::<FakeAudio, String>(fake_for_call.clone()),
+    )
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+
+    // A startup-style Xrun is benign: the call stays Live.
+    fake.simulate_stream_error("输入", "Xrun", None);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(call.phase(), CallPhase::Live, "Xrun must not fail the call");
+
+    // A fatal stream error (device removed) fails the call with the reason.
+    fake.simulate_stream_error("输出", "DeviceNotAvailable", Some("headset removed"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while call.phase() != CallPhase::Failed {
+        assert!(
+            Instant::now() < deadline,
+            "expected Failed, still {:?}",
+            call.phase()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let error = call.last_error().expect("failure reason");
+    assert!(
+        error.contains("输出"),
+        "reason should name the stream: {error}"
+    );
+    assert!(
+        error.contains("DeviceNotAvailable"),
+        "reason should name the cpal kind: {error}"
+    );
+    assert!(
+        error.contains("headset removed"),
+        "reason should carry cpal's description: {error}"
+    );
+    // The ticker must have stopped with the failed call.
+    let ticks = fake.tick_count();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.tick_count(), ticks, "ticker must stop after failure");
+    call.stop();
+    assert_eq!(call.phase(), CallPhase::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn watchdog_fails_a_stalled_output_after_the_startup_grace() {
+    let p = prepare_two_clients().await;
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let config = CallConfig {
+        device_stall_grace: Duration::from_millis(200),
+        device_stall_timeout: Duration::from_millis(250),
+        ..CallConfig::default()
+    };
+    let call = VoiceCall::start(p.conn_a.clone(), p.identity_a, config, move || {
+        Ok::<FakeAudio, String>(fake_for_call.clone())
+    })
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+
+    // Keep the capture side flowing so only the output stream stalls.
+    let feeder_fake = fake.clone();
+    let feeder_stop = Arc::new(AtomicBool::new(false));
+    let feeder_stop_thread = feeder_stop.clone();
+    let feeder = std::thread::Builder::new()
+        .name("watchdog-feeder".into())
+        .spawn(move || {
+            let mut index = 0u64;
+            while !feeder_stop_thread.load(Ordering::Relaxed) {
+                feeder_fake.push_capture(tone_frame(index));
+                index += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(call.phase(), CallPhase::Live);
+
+    // Output callbacks stop (device unplugged/stalled); the input keeps going.
+    fake.set_output_stalled(true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while call.phase() != CallPhase::Failed {
+        assert!(
+            Instant::now() < deadline,
+            "expected output-stall failure, still {:?}",
+            call.phase()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let error = call.last_error().expect("watchdog reason");
+    assert!(error.contains("输出流"), "reason: {error}");
+    assert!(error.contains("没有回调"), "reason: {error}");
+    feeder_stop.store(true, Ordering::Relaxed);
+    let _ = feeder.join();
+    call.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn watchdog_fails_a_stalled_input_after_the_startup_grace() {
+    let p = prepare_two_clients().await;
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let config = CallConfig {
+        device_stall_grace: Duration::from_millis(200),
+        device_stall_timeout: Duration::from_millis(250),
+        ..CallConfig::default()
+    };
+    let call = VoiceCall::start(p.conn_a.clone(), p.identity_a, config, move || {
+        Ok::<FakeAudio, String>(fake_for_call.clone())
+    })
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+
+    // Feed capture for a while (past the grace period), then stop feeding:
+    // the fake input "callback" counter freezes while the output ticks on.
+    for index in 0..15u64 {
+        push_frame(&fake, tone_frame(index)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while call.phase() != CallPhase::Failed {
+        assert!(
+            Instant::now() < deadline,
+            "expected input-stall failure, still {:?}",
+            call.phase()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let error = call.last_error().expect("watchdog reason");
+    assert!(error.contains("输入流"), "reason: {error}");
+    assert!(error.contains("没有回调"), "reason: {error}");
+    call.stop();
 }

@@ -7,7 +7,7 @@
 //! otherwise unchanged — the same supervisor, queues and mixer pump run on
 //! Linux without any audio hardware.
 
-use crate::call::{CallAudio, CallAudioStats, CallTicker};
+use crate::call::{CallAudio, CallAudioStats, CallStreamError, CallTicker};
 use crate::codec::FRAME_SAMPLES;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,9 @@ pub struct FakeAudio {
 struct FakeAudioInner {
     capture: Mutex<VecDeque<[i16; FRAME_SAMPLES]>>,
     playback: Mutex<Vec<[i16; FRAME_SAMPLES]>>,
+    stream_errors: Mutex<Vec<CallStreamError>>,
+    output_stalled: AtomicBool,
+    input_callbacks: AtomicU64,
     tick_count: AtomicU64,
 }
 
@@ -40,6 +43,9 @@ impl FakeAudio {
             inner: Arc::new(FakeAudioInner {
                 capture: Mutex::new(VecDeque::new()),
                 playback: Mutex::new(Vec::new()),
+                stream_errors: Mutex::new(Vec::new()),
+                output_stalled: AtomicBool::new(false),
+                input_callbacks: AtomicU64::new(0),
                 tick_count: AtomicU64::new(0),
             }),
         }
@@ -82,15 +88,47 @@ impl FakeAudio {
     pub fn tick_count(&self) -> u64 {
         self.inner.tick_count.load(Ordering::Relaxed)
     }
+
+    /// Simulate a cpal stream error on this fake device. `stream` is `"输入"`
+    /// or `"输出"`; `kind` is a cpal `ErrorKind` name such as
+    /// `"DeviceNotAvailable"`, `"BackendError"`, `"Xrun"`. VoiceCall's
+    /// supervisor picks it up on its next monitor tick.
+    pub fn simulate_stream_error(
+        &self,
+        stream: &'static str,
+        kind: &'static str,
+        message: Option<&str>,
+    ) {
+        self.inner
+            .stream_errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(CallStreamError {
+                stream,
+                kind,
+                message: message.map(str::to_owned),
+            });
+    }
+
+    /// Simulate a stalled output device: the fake ticker stops producing
+    /// frames (its callback/`tick_count` counter freezes) until cleared.
+    pub fn set_output_stalled(&self, stalled: bool) {
+        self.inner.output_stalled.store(stalled, Ordering::Relaxed);
+    }
 }
 
 impl CallAudio for FakeAudio {
     fn try_recv_capture(&self) -> Option<[i16; FRAME_SAMPLES]> {
-        self.inner
+        let frame = self
+            .inner
             .capture
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .pop_front()
+            .pop_front();
+        if frame.is_some() {
+            self.inner.input_callbacks.fetch_add(1, Ordering::Relaxed);
+        }
+        frame
     }
 
     fn spawn_ticker(
@@ -104,6 +142,10 @@ impl CallAudio for FakeAudio {
             .name("ycall-fake-ticker".into())
             .spawn(move || {
                 while !stop_thread.load(Ordering::Relaxed) {
+                    if inner.output_stalled.load(Ordering::Relaxed) {
+                        thread::sleep(FAKE_TICK_PERIOD);
+                        continue;
+                    }
                     let Some(frame) = tick() else {
                         break;
                     };
@@ -125,8 +167,29 @@ impl CallAudio for FakeAudio {
 
     fn stats(&self) -> CallAudioStats {
         // No ring buffer / underrun concept: the fake ticker simply records
-        // every frame the VoiceCall ticker produces.
-        CallAudioStats::default()
+        // every frame the VoiceCall ticker produces. Callback counters are
+        // "capture frames handed out" and "ticker ticks" so the supervisor's
+        // stall watchdog works the same way as with real devices.
+        let stream_errors = self
+            .inner
+            .stream_errors
+            .lock()
+            .map(|errors| errors.len() as u64)
+            .unwrap_or(0);
+        CallAudioStats {
+            stream_errors,
+            input_callbacks: self.inner.input_callbacks.load(Ordering::Relaxed),
+            output_callbacks: self.inner.tick_count.load(Ordering::Relaxed),
+            ..CallAudioStats::default()
+        }
+    }
+
+    fn stream_error_events(&self) -> Vec<CallStreamError> {
+        self.inner
+            .stream_errors
+            .lock()
+            .map(|errors| errors.clone())
+            .unwrap_or_default()
     }
 }
 

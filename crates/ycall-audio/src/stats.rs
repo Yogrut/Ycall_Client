@@ -29,6 +29,12 @@ pub struct AudioConfig {
     /// blocker) in the capture pipeline. On by default; `echo --no-highpass`
     /// turns it off for comparison.
     pub capture_highpass: bool,
+    /// Optional input device name. `None` = default input device. When a name
+    /// is given but not found, `AudioIo` falls back to the default device and
+    /// records a warning (see `AudioIo::input_device_warning`).
+    pub input_device: Option<String>,
+    /// Optional output device name; same fallback rule as `input_device`.
+    pub output_device: Option<String>,
 }
 
 impl Default for AudioConfig {
@@ -40,6 +46,8 @@ impl Default for AudioConfig {
             ticker_poll_ms: 5,
             raw_capture_tap: false,
             capture_highpass: true,
+            input_device: None,
+            output_device: None,
         }
     }
 }
@@ -73,6 +81,10 @@ pub struct AudioStats {
     pub output_callback_frames_last: u32,
     pub output_callback_frames_min: u32,
     pub output_callback_frames_max: u32,
+    /// Total cpal data-callback invocations since the stream started (used by
+    /// VoiceCall's stream-stall watchdog).
+    pub input_callback_count: u64,
+    pub output_callback_count: u64,
     /// Processing time measured around the body of each capture data callback.
     pub input_callback_timing: CallbackTimingStats,
     /// Processing time measured around the body of each playback data callback.

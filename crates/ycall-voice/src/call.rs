@@ -4,7 +4,8 @@
 //! feeds the [`Mixer`] into the audio device.
 //!
 //! Layering:
-//! * pure logic — [`CallState`] (phase + mute/deafen gates), [`SendClock`],
+//! * pure logic — [`CallState`] (phase + mute/deafen/PTT gates), [`VadGate`]
+//!   (energy VAD + hangover), [`SendScheduler`] (pre-roll + seq/ts),
 //!   [`PlaybackPump`] (ticker-thread mixer pump) — unit-tested everywhere;
 //! * [`CallAudio`] — the minimal audio seam. Real devices are implemented for
 //!   `ycall-audio`'s `AudioIo` on Windows; tests use [`FakeAudio`];
@@ -25,7 +26,8 @@
 use crate::codec::{FRAME_SAMPLES, VoiceEncoder};
 use crate::mixer::{Mixer, MixerConfig, MixerStats, MixerTotals};
 use crate::session::{AudioFrame, VoiceSession};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -41,6 +43,17 @@ pub const SLOT_QUEUE_FRAMES: usize = 8;
 const CONNECTION_POLL: Duration = Duration::from_millis(50);
 /// Capture polling wake-up granularity (the cadence is the capture queue).
 const CAPTURE_POLL: Duration = Duration::from_millis(1);
+const SEND_MODE_VAD: u8 = 0;
+const SEND_MODE_PTT: u8 = 1;
+/// 1 s at 20 ms per frame.
+const RMS_WINDOW_FRAMES: usize = 50;
+
+pub const DEFAULT_VAD_RMS_THRESHOLD: u16 = 60;
+pub const DEFAULT_VAD_HANGOVER_FRAMES: u32 = 15;
+pub const DEFAULT_PRE_ROLL_FRAMES: usize = 3;
+pub const DEFAULT_PTT_RELEASE_DELAY_MS: u32 = 100;
+pub const DEFAULT_DEVICE_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_DEVICE_STALL_GRACE: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // Pure state machine (phase + mute/deafen gates)
@@ -93,6 +106,9 @@ pub struct CallState {
     phase: AtomicU8,
     muted: AtomicBool,
     deafened: AtomicBool,
+    /// 0 = VAD gating, 1 = push-to-talk gating.
+    send_mode: AtomicU8,
+    ptt_pressed: AtomicBool,
 }
 
 impl Default for CallState {
@@ -107,6 +123,8 @@ impl CallState {
             phase: AtomicU8::new(CallPhase::Idle as u8),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            send_mode: AtomicU8::new(SEND_MODE_VAD),
+            ptt_pressed: AtomicBool::new(false),
         }
     }
 
@@ -132,6 +150,28 @@ impl CallState {
     /// running, so undeafen resumes immediately.
     pub fn set_deafened(&self, deafened: bool) {
         self.deafened.store(deafened, Ordering::Relaxed);
+    }
+
+    /// Switch between VAD-gated sending (false) and push-to-talk (true).
+    pub fn set_ptt_mode(&self, ptt: bool) {
+        self.send_mode.store(
+            if ptt { SEND_MODE_PTT } else { SEND_MODE_VAD },
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn is_ptt_mode(&self) -> bool {
+        self.send_mode.load(Ordering::Relaxed) == SEND_MODE_PTT
+    }
+
+    /// PTT key state: true = pressed (sending), false = released. Only has an
+    /// effect while in PTT mode; VAD mode ignores it.
+    pub fn set_ptt(&self, pressed: bool) {
+        self.ptt_pressed.store(pressed, Ordering::Relaxed);
+    }
+
+    pub fn is_ptt_pressed(&self) -> bool {
+        self.ptt_pressed.load(Ordering::Relaxed)
     }
 
     fn transition(&self, from: CallPhase, to: CallPhase) -> bool {
@@ -200,28 +240,255 @@ impl CallState {
     }
 }
 
-/// Per-frame `(seq, timestamp)` clock. It always advances once per captured
-/// frame (even when muted so timestamps keep following the capture clock);
-/// `next(false)` returns `None` — "don't send this frame".
-#[derive(Debug)]
-struct SendClock {
-    next_index: u32,
+/// Combined send decision used by the send task: session/mute gate AND the
+/// content gate (VAD or PTT). Pure, unit-tested.
+fn send_allowed(state: &CallState, content_gate: bool) -> bool {
+    state.audio_send_enabled() && content_gate
 }
 
-impl SendClock {
-    fn new() -> Self {
-        Self { next_index: 0 }
-    }
+// ---------------------------------------------------------------------------
+// Send-side gating: energy VAD (+ hangover + pre-roll), PTT (+ release delay)
+// ---------------------------------------------------------------------------
 
-    fn next(&mut self, allow_send: bool) -> Option<(u16, u32)> {
-        let index = self.next_index;
-        self.next_index = self.next_index.wrapping_add(1);
-        if allow_send {
-            Some((index as u16, index.wrapping_mul(FRAME_SAMPLES as u32)))
-        } else {
-            None
+/// Simple energy-gate VAD configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VadConfig {
+    pub enabled: bool,
+    /// Frame RMS (i16 units, 0..=32767) at or above which a frame counts as
+    /// speech. `call --vad-threshold` sets this.
+    pub rms_threshold: u16,
+    /// How many below-threshold frames are still sent after speech ends.
+    pub hangover_frames: u32,
+    /// Recent captured frames re-sent in order before the triggering frame when
+    /// sending opens (pre-roll). 0 disables pre-roll.
+    pub pre_roll_frames: usize,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rms_threshold: DEFAULT_VAD_RMS_THRESHOLD,
+            hangover_frames: DEFAULT_VAD_HANGOVER_FRAMES,
+            pre_roll_frames: DEFAULT_PRE_ROLL_FRAMES,
         }
     }
+}
+
+/// RMS of one 20 ms frame in i16 units (0..=32767).
+fn frame_rms(frame: &[i16; FRAME_SAMPLES]) -> u16 {
+    let sum: f64 = frame
+        .iter()
+        .map(|&sample| {
+            let value = f64::from(sample);
+            value * value
+        })
+        .sum();
+    (sum / FRAME_SAMPLES as f64)
+        .sqrt()
+        .round()
+        .clamp(0.0, f64::from(u16::MAX)) as u16
+}
+
+/// Sliding 1-second window of per-frame input RMS (for `--vad-threshold` tuning).
+struct RmsMeter {
+    window: VecDeque<u16>,
+}
+
+impl RmsMeter {
+    fn new() -> Self {
+        Self {
+            window: VecDeque::with_capacity(RMS_WINDOW_FRAMES),
+        }
+    }
+
+    /// Push the newest frame RMS and return the maximum over the last 1 second
+    /// (last 50 frames, or fewer at the start).
+    fn push(&mut self, rms: u16) -> u16 {
+        self.window.push_back(rms);
+        while self.window.len() > RMS_WINDOW_FRAMES {
+            self.window.pop_front();
+        }
+        self.window.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// Energy-threshold VAD with hangover. `update(rms)` returns whether the gate
+/// is open for this frame.
+struct VadGate {
+    config: VadConfig,
+    open: bool,
+    below_run: u32,
+}
+
+impl VadGate {
+    fn new(config: VadConfig) -> Self {
+        Self {
+            config,
+            open: false,
+            below_run: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.open = false;
+        self.below_run = 0;
+    }
+
+    fn update(&mut self, rms: u16) -> bool {
+        if !self.config.enabled {
+            self.open = true;
+            self.below_run = 0;
+            return true;
+        }
+        if rms >= self.config.rms_threshold {
+            self.open = true;
+            self.below_run = 0;
+            true
+        } else if self.open {
+            // Hangover: keep sending a few below-threshold frames so word
+            // endings are not chopped off.
+            if self.below_run < self.config.hangover_frames {
+                self.below_run += 1;
+                true
+            } else {
+                self.open = false;
+                false
+            }
+        } else {
+            false
+        }
+    }
+}
+
+fn release_delay_frames(release_delay_ms: u32) -> u32 {
+    if release_delay_ms == 0 {
+        0
+    } else {
+        release_delay_ms.div_ceil(20)
+    }
+}
+
+/// Push-to-talk gate: sends while pressed, plus a configurable short hold after
+/// release (default 100 ms = 5 frames) so trailing syllables are not cut.
+struct PttGate {
+    release_frames: u32,
+    hold: u32,
+}
+
+impl PttGate {
+    fn new(release_delay_ms: u32) -> Self {
+        Self {
+            release_frames: release_delay_frames(release_delay_ms),
+            hold: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hold = 0;
+    }
+
+    fn update(&mut self, pressed: bool) -> bool {
+        if pressed {
+            self.hold = self.release_frames;
+            true
+        } else if self.hold > 0 {
+            self.hold -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// One frame ready to encode & send (carries its capture-clock seq/ts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutgoingFrame {
+    seq: u16,
+    ts: u32,
+    pcm: [i16; FRAME_SAMPLES],
+}
+
+/// Assigns capture-clock `(seq, ts)` to every captured frame and manages the
+/// pre-roll buffer. `push(frame, emit)` returns the frames to send in order:
+///
+/// * while closed: frames are kept in a ring of the last `pre_roll_frames`;
+/// * when sending opens: the buffered pre-roll frames go first, in order,
+///   followed by the current frame. Their seq/ts are those assigned at capture
+///   time, so they are contiguous (`k-pre_roll ..= k`) even though the earlier
+///   frames were not sent when captured;
+/// * while open: just the current frame.
+struct SendScheduler {
+    next_index: u32,
+    sending: bool,
+    pre_roll: VecDeque<OutgoingFrame>,
+    pre_roll_frames: usize,
+}
+
+impl SendScheduler {
+    fn new(pre_roll_frames: usize) -> Self {
+        Self {
+            next_index: 0,
+            sending: false,
+            pre_roll: VecDeque::with_capacity(pre_roll_frames.max(1)),
+            pre_roll_frames,
+        }
+    }
+
+    /// Returns `(frames_to_send_in_order, pre_roll_frames_flushed)`.
+    fn push(&mut self, pcm: [i16; FRAME_SAMPLES], emit: bool) -> (Vec<OutgoingFrame>, usize) {
+        let index = self.next_index;
+        self.next_index = self.next_index.wrapping_add(1);
+        let current = OutgoingFrame {
+            seq: index as u16,
+            ts: index.wrapping_mul(FRAME_SAMPLES as u32),
+            pcm,
+        };
+        if emit {
+            let mut out = Vec::with_capacity(self.pre_roll.len() + 1);
+            let flushed = if self.sending {
+                self.pre_roll.clear();
+                0
+            } else {
+                let count = self.pre_roll.len();
+                out.extend(self.pre_roll.drain(..));
+                count
+            };
+            out.push(current);
+            self.sending = true;
+            (out, flushed)
+        } else {
+            self.sending = false;
+            if self.pre_roll_frames > 0 {
+                while self.pre_roll.len() >= self.pre_roll_frames {
+                    self.pre_roll.pop_front();
+                }
+                self.pre_roll.push_back(current);
+            }
+            (Vec::new(), 0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream-error classification
+// ---------------------------------------------------------------------------
+
+/// One backend stream error, as reported to VoiceCall's supervisor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallStreamError {
+    /// `"输入"` or `"输出"`.
+    pub stream: &'static str,
+    /// cpal `ErrorKind` name, e.g. `DeviceNotAvailable` / `BackendError` / `Xrun`.
+    pub kind: &'static str,
+    pub message: Option<String>,
+}
+
+/// `Xrun` (an underrun/overrun; 5a real runs show one benign startup input
+/// Xrun every time) and `DeviceChanged` (cpal auto-rerouted, stream alive) are
+/// not fatal. Every other stream error puts the call into `Failed`.
+pub fn is_fatal_stream_error(kind: &str) -> bool {
+    !matches!(kind, "Xrun" | "DeviceChanged")
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +505,9 @@ pub struct CallAudioStats {
     pub captured_frames: u64,
     pub capture_dropped_frames: u64,
     pub stream_errors: u64,
+    /// cpal data-callback counts (for the stream-stall watchdog).
+    pub input_callbacks: u64,
+    pub output_callbacks: u64,
 }
 
 /// Handle to a running ticker; dropping it stops and joins the ticker thread.
@@ -260,6 +530,11 @@ pub trait CallAudio: Send + Sync + 'static {
     ) -> Result<Box<dyn CallTicker>, String>;
 
     fn stats(&self) -> CallAudioStats;
+
+    /// Stream errors recorded by the backend (oldest first). The supervisor
+    /// classifies new entries: `Xrun`/`DeviceChanged` are benign, everything
+    /// else fails the call with the reported reason.
+    fn stream_error_events(&self) -> Vec<CallStreamError>;
 }
 
 #[cfg(windows)]
@@ -286,7 +561,20 @@ impl CallAudio for ycall_audio::AudioIo {
             captured_frames: stats.captured_frames,
             capture_dropped_frames: stats.capture_dropped_frames,
             stream_errors: stats.stream_errors,
+            input_callbacks: stats.input_callback_count,
+            output_callbacks: stats.output_callback_count,
         }
+    }
+
+    fn stream_error_events(&self) -> Vec<CallStreamError> {
+        ycall_audio::AudioIo::stream_error_events(self)
+            .into_iter()
+            .map(|event| CallStreamError {
+                stream: event.stream,
+                kind: event.kind,
+                message: event.message,
+            })
+            .collect()
     }
 }
 
@@ -312,6 +600,8 @@ struct CallSnapshot {
     ring_level_frames: f32,
     ring_level_min_frames: f32,
     ring_level_max_frames: f32,
+    input_callbacks: u64,
+    output_callbacks: u64,
 }
 
 /// Owned by the ticker thread: the Mixer plus the receiving end of the bounded
@@ -378,6 +668,8 @@ impl PlaybackPump {
             ring_level_frames: audio.ring_level_frames,
             ring_level_min_frames: audio.ring_level_min_frames,
             ring_level_max_frames: audio.ring_level_max_frames,
+            input_callbacks: audio.input_callbacks,
+            output_callbacks: audio.output_callbacks,
         }
     }
 }
@@ -391,6 +683,15 @@ pub struct CallConfig {
     /// Bounded receive → ticker queue capacity in 20 ms frames.
     pub recv_queue_frames: usize,
     pub mixer: MixerConfig,
+    pub vad: VadConfig,
+    /// Start in push-to-talk mode (only send while `set_ptt(true)`).
+    pub ptt_mode: bool,
+    /// How long sending continues after PTT is released (default 100 ms).
+    pub ptt_release_delay_ms: u32,
+    /// No-callback watchdog: fail after this long without a callback.
+    pub device_stall_timeout: Duration,
+    /// No-callback watchdog is disabled for this long after the call goes Live.
+    pub device_stall_grace: Duration,
 }
 
 impl Default for CallConfig {
@@ -398,6 +699,11 @@ impl Default for CallConfig {
         Self {
             recv_queue_frames: DEFAULT_RECV_QUEUE_FRAMES,
             mixer: MixerConfig::default(),
+            vad: VadConfig::default(),
+            ptt_mode: false,
+            ptt_release_delay_ms: DEFAULT_PTT_RELEASE_DELAY_MS,
+            device_stall_timeout: DEFAULT_DEVICE_STALL_TIMEOUT,
+            device_stall_grace: DEFAULT_DEVICE_STALL_GRACE,
         }
     }
 }
@@ -428,6 +734,18 @@ pub struct CallStats {
     pub ring_level_frames: f32,
     pub ring_level_min_frames: f32,
     pub ring_level_max_frames: f32,
+    pub vad_suppressed_frames: u64,
+    pub ptt_released_frames: u64,
+    pub pre_roll_flushed_frames: u64,
+    /// RMS of the most recent captured input frame, in i16 units (for tuning
+    /// `--vad-threshold`).
+    pub current_input_rms: u16,
+    /// Maximum per-frame input RMS over the last 1 second (last 50 frames).
+    pub max_input_rms_1s: u16,
+    pub input_callbacks: u64,
+    pub output_callbacks: u64,
+    pub ptt_mode: bool,
+    pub ptt_pressed: bool,
     pub last_error: Option<String>,
 }
 
@@ -447,6 +765,11 @@ struct CallShared {
     recv_frames: AtomicU64,
     recv_queue_dropped: AtomicU64,
     recv_errors: AtomicU64,
+    vad_suppressed_frames: AtomicU64,
+    ptt_released_frames: AtomicU64,
+    pre_roll_flushed_frames: AtomicU64,
+    current_input_rms: AtomicU32,
+    max_input_rms_1s: AtomicU32,
     snapshot: Mutex<CallSnapshot>,
 }
 
@@ -466,6 +789,11 @@ impl CallShared {
             recv_frames: AtomicU64::new(0),
             recv_queue_dropped: AtomicU64::new(0),
             recv_errors: AtomicU64::new(0),
+            vad_suppressed_frames: AtomicU64::new(0),
+            ptt_released_frames: AtomicU64::new(0),
+            pre_roll_flushed_frames: AtomicU64::new(0),
+            current_input_rms: AtomicU32::new(0),
+            max_input_rms_1s: AtomicU32::new(0),
             snapshot: Mutex::new(CallSnapshot::default()),
         }
     }
@@ -534,6 +862,9 @@ impl VoiceCall {
         F: FnOnce() -> Result<A, String> + Send + 'static,
     {
         let shared = Arc::new(CallShared::new(&config));
+        if config.ptt_mode {
+            shared.state.set_ptt_mode(true);
+        }
         let thread_shared = shared.clone();
         let supervisor = thread::Builder::new()
             .name("ycall-voice-call".into())
@@ -578,6 +909,28 @@ impl VoiceCall {
         self.shared.state.set_deafened(deafened);
     }
 
+    /// Push-to-talk key state: true = pressed (sending allowed in PTT mode),
+    /// false = released. In PTT mode sending keeps going for
+    /// `CallConfig.ptt_release_delay_ms` after release (default 100 ms), then
+    /// stops until pressed again.
+    pub fn set_ptt(&self, pressed: bool) {
+        self.shared.state.set_ptt(pressed);
+    }
+
+    /// Switch between VAD-gated sending (false, default) and push-to-talk
+    /// (true). Changing the mode resets the send gate state.
+    pub fn set_ptt_mode(&self, enabled: bool) {
+        self.shared.state.set_ptt_mode(enabled);
+    }
+
+    pub fn is_ptt_mode(&self) -> bool {
+        self.shared.state.is_ptt_mode()
+    }
+
+    pub fn is_ptt_pressed(&self) -> bool {
+        self.shared.state.is_ptt_pressed()
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.shared
             .last_error
@@ -613,6 +966,15 @@ impl VoiceCall {
             ring_level_frames: snapshot.ring_level_frames,
             ring_level_min_frames: snapshot.ring_level_min_frames,
             ring_level_max_frames: snapshot.ring_level_max_frames,
+            vad_suppressed_frames: shared.vad_suppressed_frames.load(Ordering::Relaxed),
+            ptt_released_frames: shared.ptt_released_frames.load(Ordering::Relaxed),
+            pre_roll_flushed_frames: shared.pre_roll_flushed_frames.load(Ordering::Relaxed),
+            current_input_rms: shared.current_input_rms.load(Ordering::Relaxed) as u16,
+            max_input_rms_1s: shared.max_input_rms_1s.load(Ordering::Relaxed) as u16,
+            input_callbacks: snapshot.input_callbacks,
+            output_callbacks: snapshot.output_callbacks,
+            ptt_mode: shared.state.is_ptt_mode(),
+            ptt_pressed: shared.state.is_ptt_pressed(),
             last_error: self.last_error(),
         }
     }
@@ -783,6 +1145,10 @@ where
     // ---- 4. Open audio after controls succeeded. --------------------------
     let audio: Arc<dyn CallAudio> =
         Arc::new(open_audio().map_err(|error| format!("打开音频设备失败：{error}"))?);
+    let vad_config = config.vad;
+    let ptt_release_delay_ms = config.ptt_release_delay_ms;
+    let device_stall_timeout = config.device_stall_timeout;
+    let device_stall_grace = config.device_stall_grace;
     let (frame_tx, frame_rx) =
         sync_channel::<(AudioFrame, Instant)>(config.recv_queue_frames.max(1));
     let mut pump = PlaybackPump::new(config.mixer, frame_rx, slot_rx);
@@ -855,33 +1221,83 @@ where
                 return;
             }
         };
-        let mut clock = SendClock::new();
+        let mut scheduler = SendScheduler::new(vad_config.pre_roll_frames);
+        let mut vad = VadGate::new(vad_config);
+        let mut ptt = PttGate::new(ptt_release_delay_ms);
+        let mut rms_meter = RmsMeter::new();
+        let mut last_ptt_mode = send_shared.state.is_ptt_mode();
         loop {
             if send_shared.is_stopping() {
                 break;
             }
             if let Some(frame) = send_audio.try_recv_capture() {
                 send_shared.capture_frames.fetch_add(1, Ordering::Relaxed);
-                let allow_send = send_shared.state.audio_send_enabled();
-                let Some((seq, ts)) = clock.next(allow_send) else {
-                    // Muted: drain the capture queue (no backlog), advance the
-                    // seq/ts clock, but do not encode or send a packet.
+                // RMS statistics are computed for every captured frame (also
+                // while muted / gate closed) so --vad-threshold can be tuned.
+                let rms = frame_rms(&frame);
+                let max_rms_1s = rms_meter.push(rms);
+                send_shared
+                    .current_input_rms
+                    .store(u32::from(rms), Ordering::Relaxed);
+                send_shared
+                    .max_input_rms_1s
+                    .store(u32::from(max_rms_1s), Ordering::Relaxed);
+
+                let ptt_mode = send_shared.state.is_ptt_mode();
+                if ptt_mode != last_ptt_mode {
+                    // Mode switch: drop stale gate/hangover state.
+                    vad.reset();
+                    ptt.reset();
+                    last_ptt_mode = ptt_mode;
+                }
+                let content_gate = if ptt_mode {
+                    ptt.update(send_shared.state.is_ptt_pressed())
+                } else {
+                    vad.update(rms)
+                };
+                let allowed = send_shared.state.audio_send_enabled();
+                let emit = send_allowed(&send_shared.state, content_gate);
+                let (frames, pre_roll_flushed) = scheduler.push(frame, emit);
+                if pre_roll_flushed > 0 {
+                    send_shared
+                        .pre_roll_flushed_frames
+                        .fetch_add(pre_roll_flushed as u64, Ordering::Relaxed);
+                }
+                if !allowed {
+                    // Muted (or not Live): drain the capture queue, advance the
+                    // capture clock via the scheduler, but send nothing.
                     send_shared
                         .muted_skipped_frames
                         .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                };
-                match encoder.encode(&frame) {
-                    Ok(packet) => match send_session.send_audio(seq, ts, &packet).await {
-                        Ok(()) => {
-                            send_shared.sent_frames.fetch_add(1, Ordering::Relaxed);
+                } else if !content_gate {
+                    if ptt_mode {
+                        send_shared
+                            .ptt_released_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        send_shared
+                            .vad_suppressed_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                for outgoing in frames {
+                    match encoder.encode(&outgoing.pcm) {
+                        Ok(packet) => {
+                            match send_session
+                                .send_audio(outgoing.seq, outgoing.ts, &packet)
+                                .await
+                            {
+                                Ok(()) => {
+                                    send_shared.sent_frames.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) => {
+                                    send_shared.send_errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                         Err(_) => {
-                            send_shared.send_errors.fetch_add(1, Ordering::Relaxed);
+                            send_shared.encode_errors.fetch_add(1, Ordering::Relaxed);
                         }
-                    },
-                    Err(_) => {
-                        send_shared.encode_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             } else {
@@ -890,11 +1306,69 @@ where
         }
     });
 
-    // ---- 8. Monitor Connection while Live. --------------------------------
+    // ---- 8. Monitor Connection, stream errors & callbacks while Live. ------
+    // The no-callback watchdog is disabled during the startup grace period.
+    let live_since = Instant::now();
+    let mut last_stream_error_count = 0usize;
+    let mut last_input_callbacks = audio.stats().input_callbacks;
+    let mut last_output_callbacks = audio.stats().output_callbacks;
+    let mut last_input_change = live_since;
+    let mut last_output_change = live_since;
     let outcome: Result<(), String> = loop {
         tokio::select! {
             _ = wait_for_stop(&mut stop_rx) => break Ok(()),
             _ = tokio::time::sleep(CONNECTION_POLL) => {
+                // --- stream errors from the cpal error callbacks -----------
+                // Xrun / DeviceChanged are benign (5a real runs always show one
+                // startup input Xrun); every other kind fails the call with the
+                // reported reason.
+                let stream_errors = audio.stream_error_events();
+                if stream_errors.len() > last_stream_error_count {
+                    let mut fatal = None;
+                    for error in &stream_errors[last_stream_error_count..] {
+                        if is_fatal_stream_error(error.kind) {
+                            let detail = match &error.message {
+                                Some(message) if !message.is_empty() => format!("：{message}"),
+                                _ => String::new(),
+                            };
+                            fatal = Some(format!(
+                                "音频流出错：{}流 {}{}",
+                                error.stream, error.kind, detail
+                            ));
+                            break;
+                        }
+                    }
+                    last_stream_error_count = stream_errors.len();
+                    if let Some(reason) = fatal {
+                        break Err(reason);
+                    }
+                }
+                // --- no-callback watchdog (3 s startup grace by default) ---
+                let now = Instant::now();
+                let audio_stats = audio.stats();
+                if audio_stats.input_callbacks != last_input_callbacks {
+                    last_input_callbacks = audio_stats.input_callbacks;
+                    last_input_change = now;
+                }
+                if audio_stats.output_callbacks != last_output_callbacks {
+                    last_output_callbacks = audio_stats.output_callbacks;
+                    last_output_change = now;
+                }
+                if now.saturating_duration_since(live_since) >= device_stall_grace {
+                    if now.saturating_duration_since(last_output_change) > device_stall_timeout {
+                        break Err(format!(
+                            "音频流出错：输出流 {:.1} 秒没有回调（设备可能已拔出）",
+                            device_stall_timeout.as_secs_f32()
+                        ));
+                    }
+                    if now.saturating_duration_since(last_input_change) > device_stall_timeout {
+                        break Err(format!(
+                            "音频流出错：输入流 {:.1} 秒没有回调（设备可能已拔出）",
+                            device_stall_timeout.as_secs_f32()
+                        ));
+                    }
+                }
+                // --- Connection: disconnect / endpoint lost / snapshots ----
                 let mut changed = false;
                 if let Some(status) = connection.status_since(last_revision) {
                     last_revision = status.revision;
@@ -1077,28 +1551,214 @@ mod tests {
         assert_eq!(state.phase(), CallPhase::Stopped);
     }
 
-    // ---- send clock: mute advances seq/ts without sending ------------------
+    // ---- send scheduler: seq/ts advance while suppressed + wraps -----------
+
+    fn sine_frame(amplitude: i16, index: usize) -> [i16; FRAME_SAMPLES] {
+        let mut out = [0i16; FRAME_SAMPLES];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let t = (index * FRAME_SAMPLES + k) as f64 / 48_000.0;
+            *slot = (f64::from(amplitude) * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()).round()
+                as i16;
+        }
+        out
+    }
+
+    fn quiet_frame(index: usize) -> [i16; FRAME_SAMPLES] {
+        sine_frame(20, index) // RMS ≈ 14, below the default threshold 60
+    }
+
+    fn loud_frame(index: usize) -> [i16; FRAME_SAMPLES] {
+        sine_frame(10_000, index) // RMS ≈ 7071, above the threshold
+    }
+
+    fn seqs(frames: &[OutgoingFrame]) -> Vec<u16> {
+        frames.iter().map(|frame| frame.seq).collect()
+    }
 
     #[test]
-    fn send_clock_advances_while_muted_and_wraps() {
-        let mut clock = SendClock::new();
-        assert_eq!(clock.next(true), Some((0, 0)));
-        assert_eq!(clock.next(true), Some((1, 960)));
-        assert_eq!(clock.next(false), None, "muted frame must not send");
-        assert_eq!(clock.next(false), None);
-        // The muted frames still advanced the clock.
-        assert_eq!(clock.next(true), Some((4, 3840)));
-
-        clock.next_index = u32::from(u16::MAX);
-        assert_eq!(clock.next(true), Some((u16::MAX, 62_913_600)));
-        assert_eq!(clock.next(true), Some((0, 62_914_560)), "seq wraps at u16");
-
-        clock.next_index = 4_473_925;
+    fn send_scheduler_advances_seq_ts_while_suppressed_and_wraps() {
+        let mut scheduler = SendScheduler::new(3);
+        for _ in 0..3 {
+            let (frames, _) = scheduler.push([0i16; FRAME_SAMPLES], false);
+            assert!(frames.is_empty());
+        }
+        // Suppressed frames still advanced the capture clock; opening flushes
+        // the three pre-roll frames, then the current frame: contiguous 0..=3.
+        let (frames, flushed) = scheduler.push([0i16; FRAME_SAMPLES], true);
+        assert_eq!(flushed, 3);
+        assert_eq!(seqs(&frames), vec![0, 1, 2, 3]);
         assert_eq!(
-            clock.next(true),
-            Some((17_477, 4_473_925u32.wrapping_mul(960))),
-            "ts wraps modulo u32"
+            frames.iter().map(|f| f.ts).collect::<Vec<_>>(),
+            vec![0, 960, 1920, 2880]
         );
+
+        scheduler.next_index = u32::from(u16::MAX);
+        let (frames, _) = scheduler.push([0i16; FRAME_SAMPLES], true);
+        assert_eq!(seqs(&frames), vec![u16::MAX]);
+        assert_eq!(frames[0].ts, 62_913_600);
+        let (frames, _) = scheduler.push([0i16; FRAME_SAMPLES], true);
+        assert_eq!(seqs(&frames), vec![0], "seq wraps at u16");
+        assert_eq!(frames[0].ts, 62_914_560);
+
+        scheduler.next_index = 4_473_925;
+        let (frames, _) = scheduler.push([0i16; FRAME_SAMPLES], true);
+        assert_eq!(frames[0].seq, 17_477);
+        assert_eq!(frames[0].ts, 4_473_925u32.wrapping_mul(960));
+    }
+
+    // ---- energy VAD: threshold, hangover, pre-roll -------------------------
+
+    #[test]
+    fn vad_gate_uses_threshold_and_hangover() {
+        let config = VadConfig::default();
+        let mut gate = VadGate::new(config);
+        assert!(!gate.update(0));
+        assert!(!gate.update(59));
+        assert!(gate.update(60), "RMS at the threshold counts as speech");
+        for step in 0..15 {
+            assert!(gate.update(0), "hangover frame {step}");
+        }
+        assert!(!gate.update(0), "gate closes after 15 hangover frames");
+        assert!(gate.update(60), "speech reopens immediately");
+        assert!(gate.update(0));
+        let mut disabled = VadGate::new(VadConfig {
+            enabled: false,
+            ..config
+        });
+        assert!(disabled.update(0), "disabled VAD always sends");
+    }
+
+    #[test]
+    fn vad_pre_roll_sends_the_three_low_volume_frames_first_with_contiguous_seq() {
+        let vad_config = VadConfig::default();
+        let mut vad = VadGate::new(vad_config);
+        let mut scheduler = SendScheduler::new(vad_config.pre_roll_frames);
+        let mut emitted: Vec<OutgoingFrame> = Vec::new();
+
+        // 5 quiet frames (0..=4): suppressed; the ring keeps only the last 3.
+        for index in 0..5 {
+            let frame = quiet_frame(index);
+            let gate = vad.update(frame_rms(&frame));
+            let (frames, flushed) = scheduler.push(frame, gate);
+            assert!(frames.is_empty());
+            assert_eq!(flushed, 0);
+        }
+
+        // First loud frame (index 5) opens the gate: pre-roll 2,3,4 then 5.
+        let frame = loud_frame(5);
+        let gate = vad.update(frame_rms(&frame));
+        let (frames, flushed) = scheduler.push(frame, gate);
+        assert_eq!(flushed, 3);
+        assert_eq!(seqs(&frames), vec![2, 3, 4, 5]);
+        assert_eq!(
+            frames.iter().map(|f| f.ts).collect::<Vec<_>>(),
+            vec![1920, 2880, 3840, 4800]
+        );
+        // The FIRST packet is the low-volume pre-roll frame (capture index 2).
+        assert_eq!(frames[0].pcm, quiet_frame(2));
+        assert!(frame_rms(&frames[0].pcm) < vad_config.rms_threshold);
+        assert!(frame_rms(&frames[3].pcm) >= vad_config.rms_threshold);
+        emitted.extend(frames);
+
+        // Following loud frames go out one per frame, seq continuous.
+        for index in 6..8 {
+            let frame = loud_frame(index);
+            let gate = vad.update(frame_rms(&frame));
+            let (frames, flushed) = scheduler.push(frame, gate);
+            assert_eq!(flushed, 0);
+            assert_eq!(seqs(&frames), vec![index as u16]);
+            emitted.extend(frames);
+        }
+        assert_eq!(seqs(&emitted), vec![2, 3, 4, 5, 6, 7]);
+
+        // Hangover: 15 quiet frames still go out (indices 8..=22), then stop.
+        for index in 8..24 {
+            let frame = quiet_frame(index);
+            let gate = vad.update(frame_rms(&frame));
+            let (frames, _) = scheduler.push(frame, gate);
+            if index < 8 + 15 {
+                assert_eq!(seqs(&frames), vec![index as u16], "hangover {index}");
+                emitted.extend(frames);
+            } else {
+                assert!(frames.is_empty(), "gate closes after 15 hangover frames");
+            }
+        }
+        assert_eq!(emitted.last().unwrap().seq, 22);
+
+        // 17 more quiet frames (24..=40): closed; pre-roll keeps 38,39,40.
+        for index in 24..=40 {
+            let frame = quiet_frame(index);
+            let gate = vad.update(frame_rms(&frame));
+            let (frames, _) = scheduler.push(frame, gate);
+            assert!(frames.is_empty());
+        }
+        // Loud frame 41 opens the gate: pre-roll 38,39,40 then 41.
+        let frame = loud_frame(41);
+        let gate = vad.update(frame_rms(&frame));
+        let (frames, flushed) = scheduler.push(frame, gate);
+        assert_eq!(flushed, 3);
+        assert_eq!(seqs(&frames), vec![38, 39, 40, 41]);
+        assert_eq!(frames[0].pcm, quiet_frame(38));
+        assert!(frame_rms(&frames[0].pcm) < vad_config.rms_threshold);
+        assert!(frames.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+        assert!(frames.iter().all(|f| f.ts == u32::from(f.seq) * 960));
+    }
+
+    // ---- PTT: release delay (default 100 ms), pre-roll on press ------------
+
+    #[test]
+    fn ptt_release_holds_for_the_configured_delay_then_stops() {
+        // Default: 100 ms = 5 frames after the last pressed frame.
+        let mut ptt = PttGate::new(DEFAULT_PTT_RELEASE_DELAY_MS);
+        assert!(!ptt.update(false));
+        assert!(ptt.update(true));
+        assert!(ptt.update(true));
+        for step in 0..5 {
+            assert!(ptt.update(false), "release hold frame {step}");
+        }
+        assert!(!ptt.update(false), "stops after the 100 ms release hold");
+        assert!(!ptt.update(false));
+        assert!(ptt.update(true), "pressing again resumes immediately");
+
+        // Configurable: 40 ms = 2 frames.
+        let mut short = PttGate::new(40);
+        assert!(short.update(true));
+        assert!(short.update(false));
+        assert!(short.update(false));
+        assert!(!short.update(false));
+        // 0 ms: immediate stop.
+        let mut zero = PttGate::new(0);
+        assert!(zero.update(true));
+        assert!(!zero.update(false));
+    }
+
+    #[test]
+    fn ptt_press_flushes_pre_roll_and_release_delay_keeps_tail_frames() {
+        let mut ptt = PttGate::new(DEFAULT_PTT_RELEASE_DELAY_MS);
+        let mut scheduler = SendScheduler::new(3);
+        let mut emitted: Vec<OutgoingFrame> = Vec::new();
+        // 4 released frames: buffered only (0..=3), ring keeps 1,2,3.
+        for index in 0..4 {
+            let (frames, _) = scheduler.push(quiet_frame(index), ptt.update(false));
+            assert!(frames.is_empty());
+        }
+        // Press at frame 4: pre-roll 1,2,3 then 4.
+        let (frames, flushed) = scheduler.push(quiet_frame(4), ptt.update(true));
+        assert_eq!(flushed, 3);
+        assert_eq!(seqs(&frames), vec![1, 2, 3, 4]);
+        emitted.extend(frames);
+        let (frames, _) = scheduler.push(quiet_frame(5), ptt.update(true));
+        assert_eq!(seqs(&frames), vec![5]);
+        emitted.extend(frames);
+        // Released at 6: 5 hold frames (6..=10) still go out.
+        for index in 6..=10 {
+            let (frames, _) = scheduler.push(quiet_frame(index), ptt.update(false));
+            assert_eq!(seqs(&frames), vec![index as u16], "release hold {index}");
+            emitted.extend(frames);
+        }
+        let (frames, _) = scheduler.push(quiet_frame(11), ptt.update(false));
+        assert!(frames.is_empty());
+        assert_eq!(seqs(&emitted), (1..=10).collect::<Vec<u16>>());
     }
 
     // ---- playback pump: arrival time vs ticker time ------------------------
@@ -1195,5 +1855,88 @@ mod tests {
         assert!(pump.mixer.is_known_slot(5));
         assert_eq!(pump.mixer.speaker_count(), 1);
         assert_eq!(pump.mixer.pending_unknown_len(5), 0);
+    }
+
+    // ---- input RMS stats + VAD/PTT/stream-error defaults -------------------
+
+    #[test]
+    fn frame_rms_and_one_second_max_window() {
+        assert_eq!(frame_rms(&[0i16; FRAME_SAMPLES]), 0);
+        assert_eq!(frame_rms(&[1000i16; FRAME_SAMPLES]), 1000);
+        let loud = frame_rms(&loud_frame(0));
+        assert!((i32::from(loud) - 7071).abs() < 40, "sine RMS {loud}");
+        let quiet = frame_rms(&quiet_frame(0));
+        assert!(quiet < DEFAULT_VAD_RMS_THRESHOLD, "quiet RMS {quiet}");
+        assert!(loud >= DEFAULT_VAD_RMS_THRESHOLD);
+
+        let mut meter = RmsMeter::new();
+        for index in 0..50 {
+            meter.push(if index == 10 { 500 } else { 10 });
+        }
+        assert_eq!(meter.push(10), 500, "spike still inside the 1 s window");
+        let mut last = 500;
+        for _ in 0..10 {
+            last = meter.push(10);
+        }
+        assert_eq!(last, 10, "max drops once the spike left the 1 s window");
+    }
+
+    #[test]
+    fn mute_overrides_ptt_and_vad_content_gates() {
+        let state = CallState::new();
+        assert!(state.begin());
+        assert!(state.endpoint_received());
+        assert!(state.session_ready());
+        // VAD mode: ptt_pressed is irrelevant; the VAD gate decides.
+        assert!(send_allowed(&state, true));
+        assert!(!send_allowed(&state, false));
+        state.set_ptt(true);
+        assert!(send_allowed(&state, true), "VAD mode ignores ptt state");
+
+        state.set_ptt_mode(true);
+        assert!(state.is_ptt_mode());
+        let mut ptt = PttGate::new(DEFAULT_PTT_RELEASE_DELAY_MS);
+        assert!(!send_allowed(&state, ptt.update(false)));
+        state.set_ptt(true);
+        assert!(send_allowed(&state, ptt.update(true)));
+        // Mute wins over PTT.
+        state.set_muted(true);
+        assert!(!send_allowed(&state, ptt.update(true)));
+        state.set_muted(false);
+        assert!(send_allowed(&state, ptt.update(true)));
+        // Stop disables everything.
+        state.stop();
+        assert!(!send_allowed(&state, true));
+    }
+
+    #[test]
+    fn default_gating_and_watchdog_values_match_the_agreed_defaults() {
+        let config = CallConfig::default();
+        assert!(config.vad.enabled);
+        assert_eq!(config.vad.rms_threshold, 60);
+        assert_eq!(config.vad.hangover_frames, 15);
+        assert_eq!(config.vad.pre_roll_frames, 3);
+        assert_eq!(config.ptt_release_delay_ms, 100);
+        assert!(!config.ptt_mode);
+        assert_eq!(config.device_stall_timeout, Duration::from_secs(2));
+        assert_eq!(config.device_stall_grace, Duration::from_secs(3));
+        assert_eq!(DEFAULT_VAD_RMS_THRESHOLD, 60);
+        assert_eq!(DEFAULT_PTT_RELEASE_DELAY_MS, 100);
+    }
+
+    #[test]
+    fn stream_error_classification_is_benign_only_for_xrun_and_device_changed() {
+        assert!(!is_fatal_stream_error("Xrun"));
+        assert!(!is_fatal_stream_error("DeviceChanged"));
+        for kind in [
+            "DeviceNotAvailable",
+            "BackendError",
+            "StreamInvalidated",
+            "PermissionDenied",
+            "HostUnavailable",
+            "UnknownVariant",
+        ] {
+            assert!(is_fatal_stream_error(kind), "{kind} should be fatal");
+        }
     }
 }

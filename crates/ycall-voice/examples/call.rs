@@ -7,6 +7,10 @@
 //! Optional: `--data-dir DIR` (default `%LOCALAPPDATA%\Ycall\Desktop`),
 //! `--seconds N` (run N seconds after Live, then stop; default: until Ctrl+C).
 //!
+//! 5b options: `--list-devices`, `--input-device NAME`, `--output-device NAME`,
+//! `--ptt` (hold SPACE to talk), `--no-vad`, `--vad-threshold N`,
+//! `--vad-hangover-ms N`, `--ptt-release-ms N`.
+//!
 //! Flow: Connection → Join voice channel → `Command::Voice` → VoiceCall
 //! observes the Connection's `voice_endpoint` event → Noise handshake →
 //! `controls{send:true,receive:true}` → `AudioIo` capture/playback + ticker.
@@ -45,6 +49,14 @@ struct Args {
     nickname: String,
     data_dir: std::path::PathBuf,
     seconds: u64,
+    list_devices: bool,
+    input_device: Option<String>,
+    output_device: Option<String>,
+    ptt: bool,
+    no_vad: bool,
+    vad_threshold: u16,
+    vad_hangover_ms: u32,
+    ptt_release_ms: u32,
 }
 
 #[cfg(windows)]
@@ -63,6 +75,14 @@ fn parse_args() -> Result<Args, String> {
     let mut nickname: Option<String> = None;
     let mut data_dir: Option<std::path::PathBuf> = None;
     let mut seconds = 0u64;
+    let mut list_devices = false;
+    let mut input_device: Option<String> = None;
+    let mut output_device: Option<String> = None;
+    let mut ptt = false;
+    let mut no_vad = false;
+    let mut vad_threshold = ycall_voice::call::DEFAULT_VAD_RMS_THRESHOLD;
+    let mut vad_hangover_ms = 300u32;
+    let mut ptt_release_ms = ycall_voice::call::DEFAULT_PTT_RELEASE_DELAY_MS;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
     while index < raw.len() {
@@ -96,14 +116,66 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("--seconds 需要正整数：{value}"))?;
             }
+            "--list-devices" => list_devices = true,
+            "--input-device" => {
+                input_device = Some(raw.get(index).ok_or("--input-device 缺少名称")?.clone());
+                index += 1;
+            }
+            "--output-device" => {
+                output_device = Some(raw.get(index).ok_or("--output-device 缺少名称")?.clone());
+                index += 1;
+            }
+            "--ptt" => ptt = true,
+            "--no-vad" => no_vad = true,
+            "--vad-threshold" => {
+                let value = raw.get(index).ok_or("--vad-threshold 缺少值")?;
+                index += 1;
+                vad_threshold = value
+                    .parse::<u16>()
+                    .map_err(|_| format!("--vad-threshold 需要 0..65535 的整数：{value}"))?;
+            }
+            "--vad-hangover-ms" => {
+                let value = raw.get(index).ok_or("--vad-hangover-ms 缺少值")?;
+                index += 1;
+                vad_hangover_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--vad-hangover-ms 需要整数：{value}"))?;
+            }
+            "--ptt-release-ms" => {
+                let value = raw.get(index).ok_or("--ptt-release-ms 缺少值")?;
+                index += 1;
+                ptt_release_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--ptt-release-ms 需要整数：{value}"))?;
+            }
             "--help" | "-h" => {
                 println!(
-                    "用法: call --server http://HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称> [--data-dir DIR] [--seconds N]"
+                    "用法: call --server http://HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
+                     \x20      [--data-dir DIR] [--seconds N]\n\
+                     \x20      [--list-devices] [--input-device NAME] [--output-device NAME]\n\
+                     \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("未知参数：{other}")),
         }
+    }
+    if list_devices {
+        return Ok(Args {
+            server: String::new(),
+            channel: String::new(),
+            nickname: String::new(),
+            data_dir: data_dir.unwrap_or_else(default_data_dir),
+            seconds: 0,
+            list_devices: true,
+            input_device,
+            output_device,
+            ptt,
+            no_vad,
+            vad_threshold,
+            vad_hangover_ms,
+            ptt_release_ms,
+        });
     }
     let server = server.ok_or("缺少 --server")?;
     let server = ycall_core::origin(&server)?;
@@ -121,6 +193,14 @@ fn parse_args() -> Result<Args, String> {
         nickname,
         data_dir: data_dir.unwrap_or_else(default_data_dir),
         seconds,
+        list_devices: false,
+        input_device,
+        output_device,
+        ptt,
+        no_vad,
+        vad_threshold,
+        vad_hangover_ms,
+        ptt_release_ms,
     })
 }
 
@@ -160,11 +240,36 @@ async fn run_async() -> Result<(), String> {
     use ycall_voice::{CallConfig, CallPhase, VoiceCall};
 
     let args = parse_args()?;
-    println!("==== Ycall 语音通话（5a CLI，直连语音服务端）====");
-    println!("⚠ 请戴耳机：本示例使用默认麦克风和默认输出设备，外放可能啸叫/回声。");
+    if args.list_devices {
+        print_device_list();
+        return Ok(());
+    }
+    println!("==== Ycall 语音通话（5b CLI，直连语音服务端）====");
+    println!("⚠ 请戴耳机：本示例使用麦克风和输出设备，外放可能啸叫/回声。");
     println!("服务器: {}", args.server);
     println!("频道: {}", args.channel);
     println!("昵称: {}", args.nickname);
+    match (&args.input_device, &args.output_device) {
+        (Some(input), Some(output)) => {
+            println!("设备: 输入 `{input}` / 输出 `{output}`（按名称选择，找不到会回退默认并警告）")
+        }
+        (Some(input), None) => println!("设备: 输入 `{input}` / 输出 默认"),
+        (None, Some(output)) => println!("设备: 输入 默认 / 输出 `{output}`"),
+        (None, None) => println!("设备: 输入/输出 均为默认设备（--list-devices 可列出名称）"),
+    }
+    if args.ptt {
+        println!(
+            "发送模式: PTT —— 按住空格说话（松开后保持 {} ms 再停发；VAD 不参与）",
+            args.ptt_release_ms
+        );
+    } else if args.no_vad {
+        println!("发送模式: 不启用 VAD（持续发送，--no-vad）");
+    } else {
+        println!(
+            "发送模式: VAD —— 帧 RMS ≥ {} i16 才发送，hangover {} ms，预滚 3 帧（--no-vad 关闭）",
+            args.vad_threshold, args.vad_hangover_ms
+        );
+    }
 
     std::fs::create_dir_all(&args.data_dir)
         .map_err(|error| format!("无法创建数据目录 {}：{error}", args.data_dir.display()))?;
@@ -234,16 +339,60 @@ async fn run_async() -> Result<(), String> {
         request: "call".into(),
     })?;
 
-    let call = VoiceCall::start(connection.clone(), identity, CallConfig::default(), || {
-        ycall_audio::AudioIo::start(ycall_audio::AudioConfig::default())
+    let vad = ycall_voice::VadConfig {
+        enabled: !args.no_vad,
+        rms_threshold: args.vad_threshold,
+        hangover_frames: args.vad_hangover_ms.div_ceil(20),
+        ..ycall_voice::VadConfig::default()
+    };
+    let call_config = CallConfig {
+        vad,
+        ptt_mode: args.ptt,
+        ptt_release_delay_ms: args.ptt_release_ms,
+        ..CallConfig::default()
+    };
+    let audio_config = ycall_audio::AudioConfig {
+        input_device: args.input_device.clone(),
+        output_device: args.output_device.clone(),
+        ..ycall_audio::AudioConfig::default()
+    };
+    let device_notes: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notes_for_open = device_notes.clone();
+    let call = VoiceCall::start(connection.clone(), identity, call_config, move || {
+        let io = ycall_audio::AudioIo::start(audio_config)?;
+        if let Ok(mut notes) = notes_for_open.lock() {
+            if let Some(info) = io.input_info() {
+                notes.push(format!("输入设备: {}", info.name));
+            }
+            if let Some(info) = io.output_info() {
+                notes.push(format!("输出设备: {}", info.name));
+            }
+            if let Some(warning) = io.input_device_warning() {
+                notes.push(format!("⚠ {warning}"));
+            }
+            if let Some(warning) = io.output_device_warning() {
+                notes.push(format!("⚠ {warning}"));
+            }
+        }
+        Ok(io)
     })?;
-    call.wait_live(Duration::from_secs(20))?;
+    let live_result = call.wait_live(Duration::from_secs(20));
+    if let Ok(mut notes) = device_notes.lock() {
+        for line in notes.drain(..) {
+            println!("{line}");
+        }
+    }
+    live_result?;
     println!("通话已接通（Live），开始每秒统计…");
 
     let live_start = Instant::now();
     let mut last_report = Instant::now();
     let mut previous = call.stats();
     let mut exit_error: Option<String> = None;
+    let mut last_space = false;
+    let mut ptt_tick = tokio::time::interval(Duration::from_millis(15));
+    ptt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let mut force_stop = false;
@@ -252,7 +401,19 @@ async fn run_async() -> Result<(), String> {
                 println!("收到 Ctrl+C，正在停止…");
                 break;
             }
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = ptt_tick.tick() => {}
+        }
+        if args.ptt {
+            let pressed = space_down();
+            if pressed != last_space {
+                last_space = pressed;
+                call.set_ptt(pressed);
+                if pressed {
+                    println!("PTT: 按下（开始发送）");
+                } else {
+                    println!("PTT: 松开（保持 {} ms 后停发）", args.ptt_release_ms);
+                }
+            }
         }
         if last_report.elapsed() >= Duration::from_millis(900) {
             let current = call.stats();
@@ -325,8 +486,18 @@ fn print_stats(
         Some(ms) => format!("{ms} ms"),
         None => "—".to_owned(),
     };
+    let rms_db = dbfs(current.current_input_rms);
+    let max_rms_db = dbfs(current.max_input_rms_1s);
+    let gate_mode = if current.ptt_mode {
+        format!(
+            "PTT（按下={}）",
+            if current.ptt_pressed { "是" } else { "否" }
+        )
+    } else {
+        "VAD".to_owned()
+    };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC {} / FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {} | mute={} deafen={}",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC {} / FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {} | mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -354,5 +525,54 @@ fn print_stats(
         current.stream_errors,
         current.muted,
         current.deafened,
+        current.current_input_rms,
+        rms_db,
+        current.max_input_rms_1s,
+        max_rms_db,
+        gate_mode,
+        current.vad_suppressed_frames,
+        current.ptt_released_frames,
+        current.pre_roll_flushed_frames,
     );
+}
+
+#[cfg(windows)]
+fn dbfs(rms: u16) -> String {
+    if rms == 0 {
+        "−∞".to_owned()
+    } else {
+        format!("{:.1}", 20.0 * (f64::from(rms) / 32768.0).log10())
+    }
+}
+
+#[cfg(windows)]
+fn print_device_list() {
+    let list = ycall_audio::list_devices();
+    println!("输入设备（{}）:", list.inputs.len());
+    if list.inputs.is_empty() {
+        println!("  （无）");
+    }
+    for (index, name) in list.inputs.iter().enumerate() {
+        println!("  [{index}] {name}");
+    }
+    println!("输出设备（{}）:", list.outputs.len());
+    if list.outputs.is_empty() {
+        println!("  （无）");
+    }
+    for (index, name) in list.outputs.iter().enumerate() {
+        println!("  [{index}] {name}");
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+}
+
+/// `true` while the space bar is held (VK_SPACE = 0x20; GetAsyncKeyState's
+/// high bit is the "currently down" state). Used by `--ptt`.
+#[cfg(windows)]
+fn space_down() -> bool {
+    unsafe { (GetAsyncKeyState(0x20) as u16 & 0x8000) != 0 }
 }

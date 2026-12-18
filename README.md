@@ -159,3 +159,16 @@ cargo test -p ycall-voice --test call -- --ignored --nocapture
 ```
 
 验证：握手→controls、A→B 音频（slot/Opus 可解码）、B→A 播放、mute 停包但会话与接收/keepalive 仍在、unmute 恢复、deafen 静音帧且 recv/mixer 继续、stop 后无包且 ticker 停止。`transport`/`codec_loopback` 仍保持 ignored。
+
+## 语音通话 5b：VAD 静音停发、PTT、设备选择、流错误
+
+**为什么不用 Opus DTX**：实测现有编码器（160 帧：10–70 帧为 440 Hz 语音，其后 90 帧全静音）：DTX 关闭时静音帧每帧 3 字节（≈50 包/s）；`set_dtx(true)` 后 90 个静音帧仍发 77 个 ≤2 字节包 + 13 个 3 字节包（共 252 B，仍 ≈50 包/s）。DTX 只把包变小、不减少包数，达不到“基本不发语音包”，因此采用发送端**帧 RMS 能量门限 VAD**，不启用 Opus DTX。
+
+- **VAD**（`VadConfig`，默认开启）：每帧 960 样本算 RMS（i16 单位 0..=32767），`rms >= rms_threshold`（默认 **60**，约 −54.7 dBFS）算语音；打开后低于阈值仍继续发 `hangover_frames`=**15** 帧（300 ms），之后停发。`pre_roll_frames`=**3**：发送任务始终缓存最近 3 帧采集帧（各自带 seq/ts），门限打开时先按顺序编码发出这 3 帧，再发当前帧 → 预滚帧 seq/ts 连续（`k-3..=k`），**首个包是低音量的预滚帧**。停发期间 seq/ts 仍按采集帧推进（不重置）；恢复时到达间隔 >500 ms → 接收端 `is_new_speech_segment` 新说话段，<500 ms 由 PLC / resync 处理，两种路径都不会卡死。
+- **PTT**：`CallConfig.ptt_mode` 或 `VoiceCall::set_ptt_mode(bool)` 开启；`VoiceCall::set_ptt(bool)` 设按键状态。PTT 模式绕过 VAD（按下即发，含静音帧），松开后继续发 `ptt_release_delay_ms`（默认 **100 ms** = 5 帧）再停；mute 仍优先。`call --ptt` 每 15 ms 轮询空格（`GetAsyncKeyState(VK_SPACE)`）；`--ptt-release-ms N` 可调。`--no-vad` 回到持续发送（诊断用）。
+- **设备选择**：`ycall_audio::list_devices() -> DeviceList { inputs, outputs }`；`AudioConfig.input_device / output_device: Option<String>`（默认 None = 默认设备）；按名精确匹配（trim 后），找不到回退默认设备并记录 `AudioIo::input_device_warning() / output_device_warning()`。`call --list-devices`、`--input-device NAME`、`--output-device NAME`；live 后打印实际设备名与回退警告。echo 的所有诊断开关不变。
+- **设备拔出 / 流错误**：cpal 流错误经 `CallAudio::stream_error_events() -> Vec<CallStreamError>` 交给 supervisor；`Xrun` / `DeviceChanged` 非致命（只计数；5a 真机每次启动有 1 次输入 Xrun），其余 kind（`DeviceNotAvailable` / `BackendError` / …）→ `CallPhase::Failed` + `last_error`（含“输入流/输出流”、kind、message）。另有**无回调 watchdog**：输入/输出 cpal 回调计数在 `device_stall_timeout`（默认 2 s）内不变 → Failed（例如“音频流出错：输出流 2.0 秒没有回调（设备可能已拔出）”）；**开始后前 `device_stall_grace`（默认 3 s）不判定**。`FakeAudio::simulate_stream_error(stream, kind, message)`、`set_output_stalled(true)` 供测试。
+- **RMS 统计**（调 `--vad-threshold` 用）：`CallStats.current_input_rms`（当前帧 RMS，i16）与 `max_input_rms_1s`（最近 1 秒 / 50 帧最大 RMS）；`call` 每秒行打印 `输入RMS 当前 X（… dBFS）/ 最近1s最大 Y（… dBFS）`，并列出 `VAD跳过 / PTT松开 / 预滚补发` 计数与门控模式。`--vad-threshold N`（i16 RMS）、`--vad-hangover-ms N`。
+- **新增 `CallStats` 字段**：`vad_suppressed_frames`、`ptt_released_frames`、`pre_roll_flushed_frames`、`current_input_rms`、`max_input_rms_1s`、`input_callbacks`、`output_callbacks`、`ptt_mode`、`ptt_pressed`。
+- **默认值**：VAD 阈值 60 / hangover 15 帧 / 预滚 3 帧；PTT 释放延迟 100 ms；watchdog 2 s、宽限 3 s。
+- 单测（`crates/ycall-voice/src/call.rs`）：VAD 阈值与 hangover、预滚（首个包为低音量预滚帧、seq `2,3,4,5` 连续；长静音后 `38,39,40,41`）、PTT 释放延迟（100 ms = 5 帧、40 ms = 2 帧、0 = immediate）、PTT 预滚、RMS 滑窗、mute 优先于 PTT、默认值、流错误分类；`ycall-audio::devices` 名称解析。集成测试（ignored，真实服务端 + FakeAudio）新增 VAD 预滚/新说话段、PTT、流错误、输出/输入 watchdog 场景。
