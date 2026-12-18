@@ -15,6 +15,11 @@
 //!   --tone           do not use the microphone: send a 440 Hz sine into playback
 //!   --no-opus        bypass Opus: captured PCM goes straight to playback
 //!   --no-highpass    disable the 80 Hz DC-blocking high-pass (A/B comparison)
+//!   --record-play    record N seconds (capture-only, no output stream), close the
+//!                    input stream, then play the recorded 48 kHz mono PCM via
+//!                    the ring buffer + ticker (record and play never overlap)
+//!   --play FILE.wav  do not open the microphone: play a 48 kHz mono 16-bit WAV
+//!                    through the same ticker-driven playback path
 //!   --out-dir DIR    directory for the WAV dumps (default: current directory)
 //!
 //! Audio callbacks never allocate, lock, decode or touch the network; Opus
@@ -42,6 +47,12 @@ fn run() -> Result<(), String> {
     use ycall_audio::{AudioConfig, AudioIo};
 
     let args = parse_args()?;
+    if args.record_play {
+        return run_record_play(&args);
+    }
+    if let Some(path) = args.play.clone() {
+        return run_play_file(&path);
+    }
     if args.tone {
         println!("==== Ycall 音频回声诊断（--tone：不走麦克风/Opus，直接向播放路径送 440 Hz）====");
         println!("提醒：请把音量调到舒适水平；本模式用于验证播放路径。");
@@ -158,6 +169,8 @@ struct Args {
     tone: bool,
     no_opus: bool,
     no_highpass: bool,
+    record_play: bool,
+    play: Option<std::path::PathBuf>,
     out_dir: std::path::PathBuf,
 }
 
@@ -171,6 +184,8 @@ fn parse_args() -> Result<Args, String> {
         tone: false,
         no_opus: false,
         no_highpass: false,
+        record_play: false,
+        play: None,
         out_dir: std::path::PathBuf::from("."),
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -197,9 +212,15 @@ fn parse_args() -> Result<Args, String> {
             "--tone" => args.tone = true,
             "--no-opus" => args.no_opus = true,
             "--no-highpass" => args.no_highpass = true,
+            "--record-play" => args.record_play = true,
+            "--play" => {
+                let value = raw.get(index).ok_or("--play 缺少 WAV 文件路径")?;
+                index += 1;
+                args.play = Some(value.into());
+            }
             "--help" | "-h" => {
                 println!(
-                    "用法: echo [--seconds N] [--tone] [--no-opus] [--no-highpass] [--dump-raw] [--dump-48k] [--dump-decoded] [--out-dir DIR]"
+                    "用法: echo [--seconds N] [--tone] [--no-opus] [--no-highpass] [--dump-raw] [--dump-48k] [--dump-decoded] [--out-dir DIR]\n       echo --record-play --seconds N [--no-highpass] [--dump-48k] [--out-dir DIR]\n       echo --play FILE.wav"
                 );
                 std::process::exit(0);
             }
@@ -208,6 +229,38 @@ fn parse_args() -> Result<Args, String> {
     }
     if args.tone && (args.dump_raw || args.dump_48k) {
         return Err("--tone 不使用麦克风，不能与 --dump-raw/--dump-48k 同用".into());
+    }
+    if args.record_play {
+        if args.seconds == 0 {
+            return Err("--record-play 需要 --seconds N（N > 0）".into());
+        }
+        if args.tone || args.play.is_some() || args.no_opus {
+            return Err("--record-play 不能与 --tone / --play / --no-opus 同用".into());
+        }
+        if args.dump_raw || args.dump_decoded {
+            return Err(
+                "--record-play 只支持 --dump-48k（保存录音），不支持 --dump-raw / --dump-decoded"
+                    .into(),
+            );
+        }
+    }
+    if args.play.is_some() {
+        if args.tone
+            || args.record_play
+            || args.no_opus
+            || args.no_highpass
+            || args.dump_raw
+            || args.dump_48k
+            || args.dump_decoded
+        {
+            return Err(
+                "--play 只开输出流，不能与 --tone/--record-play/--no-opus/--no-highpass/--dump-* 同用"
+                    .into(),
+            );
+        }
+        if args.seconds > 0 {
+            return Err("--play 按 WAV 长度播放，不需要 --seconds".into());
+        }
     }
     Ok(args)
 }
@@ -438,7 +491,7 @@ fn run_tone(
                 let _ = writer.write_i16(sample);
             }
         }
-        frame
+        Some(frame)
     })?;
 
     let mut last_report = Instant::now();
@@ -462,6 +515,221 @@ fn run_tone(
     {
         writer.finish()?;
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_record_play(args: &Args) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    use ycall_audio::{AudioConfig, AudioIo, FRAME_SAMPLES};
+
+    let seconds = args.seconds;
+    let total_frames = (seconds as usize) * 50; // 20 ms per frame at 48 kHz
+    println!("==== echo --record-play：先录 {seconds} 秒（不开输出流），关闭输入流后整段播放 ====");
+    println!("⚠ 请戴耳机：第二阶段会回放刚录下的声音（无 AEC）。");
+
+    let config = AudioConfig {
+        raw_capture_tap: false,
+        capture_highpass: !args.no_highpass,
+        ..AudioConfig::default()
+    };
+    let capture_io = AudioIo::start_capture_only(config)?;
+    if let Some(input) = capture_io.input_info() {
+        println!(
+            "输入设备: {}（原生 {} Hz / {} ch）",
+            input.name, input.sample_rate, input.channels
+        );
+        println!("  路径: {}", input.route);
+    }
+    println!("第一阶段：只开输入流（不打开输出流），录 {seconds} 秒…");
+    let mut recorded: Vec<[i16; FRAME_SAMPLES]> = Vec::with_capacity(total_frames);
+    let started = Instant::now();
+    let deadline = Duration::from_secs(seconds + 5);
+    while recorded.len() < total_frames {
+        if started.elapsed() >= deadline {
+            return Err(format!(
+                "录制超时：只收到 {} / {total_frames} 帧",
+                recorded.len()
+            ));
+        }
+        match capture_io.try_recv_capture() {
+            Some(frame) => recorded.push(frame),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    let capture_stats = capture_io.stats();
+    println!(
+        "录制结束：收到 {} 帧（{:.3}s）；捕获帧 {}，丢帧 {}，stream_errors {}",
+        recorded.len(),
+        recorded.len() as f32 * 0.02,
+        capture_stats.captured_frames,
+        capture_stats.capture_dropped_frames,
+        capture_stats.stream_errors
+    );
+    print_callback_timing(&capture_io);
+    print_stream_errors(&capture_io);
+    // 关闭输入流（Drop AudioIo 会停止并释放 cpal 采集流），再开始播放。
+    drop(capture_io);
+    println!("输入流已关闭；等待 200 ms 让设备完全释放…");
+    std::thread::sleep(Duration::from_millis(200));
+
+    if args.dump_48k {
+        let path = args.out_dir.join("capture48k.wav");
+        let mut writer = WavDump::create_i16(&path, 48_000, 1)?;
+        for frame in &recorded {
+            for &sample in frame {
+                writer.write_i16(sample)?;
+            }
+        }
+        writer.finish()?;
+        println!("录音已保存: {}", path.display());
+    }
+
+    println!(
+        "第二阶段：输入流已关闭；只开输出流，经环形缓冲 + 输出回调（ticker 水位驱动）整段播放…"
+    );
+    play_frames(recorded)
+}
+
+#[cfg(windows)]
+fn run_play_file(path: &std::path::Path) -> Result<(), String> {
+    use ycall_audio::FRAME_SAMPLES;
+
+    println!("==== echo --play：不打开麦克风，播放 48 kHz 单声道 16-bit WAV ====");
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|error| format!("无法打开 WAV {}：{error}", path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate != 48_000
+        || spec.channels != 1
+        || spec.bits_per_sample != 16
+        || !matches!(spec.sample_format, hound::SampleFormat::Int)
+    {
+        return Err(format!(
+            "--play 需要 48 kHz / 单声道 / 16-bit PCM WAV；实际 {} Hz / {} ch / {}-bit {:?}（{}）",
+            spec.sample_rate,
+            spec.channels,
+            spec.bits_per_sample,
+            spec.sample_format,
+            path.display()
+        ));
+    }
+    let mut samples: Vec<i16> = Vec::new();
+    for sample in reader.samples::<i16>() {
+        samples.push(sample.map_err(|error| format!("读取 WAV 失败：{error}"))?);
+    }
+    if samples.is_empty() {
+        return Err(format!("WAV 没有采样：{}", path.display()));
+    }
+    let pad = (FRAME_SAMPLES - samples.len() % FRAME_SAMPLES) % FRAME_SAMPLES;
+    let mut frames: Vec<[i16; FRAME_SAMPLES]> =
+        Vec::with_capacity(samples.len().div_ceil(FRAME_SAMPLES));
+    for chunk in samples.chunks(FRAME_SAMPLES) {
+        let mut frame = [0i16; FRAME_SAMPLES];
+        frame[..chunk.len()].copy_from_slice(chunk);
+        frames.push(frame);
+    }
+    println!(
+        "读取 {}：{} Hz / {} ch / {}-bit，{} samples（{:.3}s）→ {} 帧（末帧补齐 {} 样本静音）",
+        path.display(),
+        spec.sample_rate,
+        spec.channels,
+        spec.bits_per_sample,
+        samples.len(),
+        samples.len() as f64 / 48_000.0,
+        frames.len(),
+        pad
+    );
+    play_frames(frames)
+}
+
+/// Play complete 48 kHz mono frames through the real playback path: a
+/// playback-only stream, the water-level ticker (`AudioIo::spawn_ticker`) and
+/// the ring buffer + output callback used by the future Mixer integration.
+#[cfg(windows)]
+fn play_frames(frames: Vec<[i16; ycall_audio::FRAME_SAMPLES]>) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use ycall_audio::{AudioConfig, AudioIo};
+
+    let total_frames = frames.len();
+    if total_frames == 0 {
+        return Err("没有可播放的帧".to_owned());
+    }
+    let mut io = AudioIo::start_playback_only(AudioConfig::default())?;
+    if let Some(output) = io.output_info() {
+        println!(
+            "输出设备: {}（原生 {} Hz / {} ch）",
+            output.name, output.sample_rate, output.channels
+        );
+        println!("  路径: {}", output.route);
+    }
+    println!(
+        "播放 {} 帧 = {:.3}s（48 kHz mono；环形缓冲 + 输出回调，ticker 水位驱动）",
+        total_frames,
+        total_frames as f32 * 0.02
+    );
+
+    let progress = Arc::new(AtomicUsize::new(0));
+    let progress_tick = progress.clone();
+    let mut index = 0usize;
+    let ticker = io.spawn_ticker(move || {
+        // Water-level pull: only called when the ring is below target.
+        if index < total_frames {
+            let frame = frames[index];
+            index += 1;
+            progress_tick.store(index, Ordering::Relaxed);
+            Some(frame)
+        } else {
+            None
+        }
+    })?;
+
+    let started = Instant::now();
+    let deadline = Duration::from_millis(total_frames as u64 * 20 + 5_000);
+    // Wait until every frame has been handed to the ring.
+    while progress.load(Ordering::Relaxed) < total_frames {
+        if started.elapsed() >= deadline {
+            return Err(format!(
+                "播放超时：ticker 只写入 {} / {total_frames} 帧",
+                progress.load(Ordering::Relaxed)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // All frames are in the ring; join the ticker so the final write is done,
+    // then drain: short callbacks at the tail are expected silence, not
+    // underruns.
+    drop(ticker);
+    io.begin_playback_drain();
+    while io.stats().ring_level_frames > 0.0 {
+        if started.elapsed() >= deadline {
+            return Err("播放超时：环形缓冲未排空".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Stop the output stream right after the ring drained, before the next
+    // callback could run.
+    io.stop_output_stream();
+
+    let stats = io.stats();
+    println!(
+        "播放完成：写入 {} 帧（{:.3}s），underrun {}，stream_errors {}，输出回调帧数 {}–{}",
+        stats.playback_written_frames,
+        stats.playback_written_frames as f32 * 0.02,
+        stats.underruns,
+        stats.stream_errors,
+        stats.output_callback_frames_min,
+        stats.output_callback_frames_max,
+    );
+    if stats.playback_written_frames != total_frames as u64 {
+        return Err(format!(
+            "播放帧数不一致：写入 {} / 期望 {total_frames}",
+            stats.playback_written_frames
+        ));
+    }
+    print_callback_timing(&io);
+    print_stream_errors(&io);
     Ok(())
 }
 

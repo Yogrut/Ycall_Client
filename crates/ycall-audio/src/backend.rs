@@ -26,6 +26,9 @@ struct Shared {
     stream_error_log: StreamErrorLog,
     in_timing: CallbackTiming,
     out_timing: CallbackTiming,
+    /// Set once all playback content has been written to the ring: callbacks
+    /// that then run short of samples are draining silence, not underruns.
+    playback_draining: AtomicBool,
     started: Instant,
     in_cb_last: AtomicU32,
     in_cb_min: AtomicU32,
@@ -60,6 +63,7 @@ impl Shared {
             stream_error_log: StreamErrorLog::new(),
             in_timing: CallbackTiming::new(),
             out_timing: CallbackTiming::new(),
+            playback_draining: AtomicBool::new(false),
             started: Instant::now(),
             in_cb_last: AtomicU32::new(0),
             in_cb_min: AtomicU32::new(u32::MAX),
@@ -421,7 +425,9 @@ where
                     &shared.out_cb_max,
                     callback_frames,
                 );
-                if pipeline.fill(data, &shared.playback) {
+                if pipeline.fill(data, &shared.playback)
+                    && !shared.playback_draining.load(Ordering::Acquire)
+                {
                     shared.playback.note_underrun();
                 }
                 let elapsed_ns = callback_start.elapsed().as_nanos() as u64;
@@ -492,6 +498,12 @@ impl AudioIo {
     /// the microphone is not opened at all.
     pub fn start_playback_only(config: AudioConfig) -> Result<Self, String> {
         Self::start_impl(config, false, true)
+    }
+
+    /// Open only the default input device (no output stream). Used by
+    /// `echo --record-play`: recording never opens the playback device.
+    pub fn start_capture_only(config: AudioConfig) -> Result<Self, String> {
+        Self::start_impl(config, true, false)
     }
 
     fn start_impl(
@@ -612,9 +624,13 @@ impl AudioIo {
     /// and only when the ring water level is below the target, call `tick()`
     /// and write one frame. This locks the Mixer cadence to the output device
     /// clock (a fixed wall-clock 20 ms timer would drift against it).
+    ///
+    /// `tick` returns `Some(frame)` while it has content; returning `None`
+    /// ends the ticker thread (used for finite playback such as `--play` and
+    /// `--record-play`). A live Mixer would keep returning `Some(frame)`.
     pub fn spawn_ticker<F>(&self, mut tick: F) -> Result<TickerHandle, String>
     where
-        F: FnMut() -> [i16; FRAME_SAMPLES] + Send + 'static,
+        F: FnMut() -> Option<[i16; FRAME_SAMPLES]> + Send + 'static,
     {
         let shared = self.shared.clone();
         let target = self.config.target_level_frames.max(1);
@@ -629,11 +645,18 @@ impl AudioIo {
                     // The while loop refills a short deficit immediately;
                     // otherwise the device drains one frame every 20 ms.
                     let budget = ticker_pull_budget(shared.playback.len_samples(), target);
+                    let mut exhausted = false;
                     for _ in 0..budget {
-                        let frame = tick();
+                        let Some(frame) = tick() else {
+                            exhausted = true;
+                            break;
+                        };
                         if !shared.playback.write_frame(&frame) {
                             break;
                         }
+                    }
+                    if exhausted {
+                        break;
                     }
                     thread::sleep(poll);
                 }
@@ -663,6 +686,20 @@ impl AudioIo {
 
     pub fn capture_queue_len(&self) -> usize {
         self.shared.capture.len()
+    }
+
+    /// Mark playback content as fully written to the ring. After this, output
+    /// callbacks that run short of samples are just draining the final tail
+    /// (zero-filled), so they are no longer counted as underruns.
+    pub fn begin_playback_drain(&self) {
+        self.shared.playback_draining.store(true, Ordering::Release);
+    }
+
+    /// Stop and drop the output stream (if any) while keeping the shared
+    /// statistics readable. Used to finish playback as soon as the ring has
+    /// drained, before the next callback could run.
+    pub fn stop_output_stream(&mut self) {
+        self._output_stream = None;
     }
 
     /// Drain raw interleaved capture samples (f32) collected by the diagnostic

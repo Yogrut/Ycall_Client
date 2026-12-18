@@ -110,3 +110,18 @@ cargo run -p ycall-audio --example echo -- --seconds 10
 | `--tone` | — | 不用麦克风：只开输出流，由水位 ticker 直接向播放路径送 440 Hz 正弦（不能与 `--dump-raw/--dump-48k` 同用） |
 | `--no-opus` | — | 旁路编解码：采集 PCM 直接送播放（此时 `decoded.wav` 与 `capture48k.wav` 逐样本相同） |
 | `--no-highpass` | — | 关闭采集管线的 80 Hz 直流阻断高通（做滤波前后 A/B 对比；`raw.wav` 始终是滤波前的原始回调样本） |
+
+### 先录后放 / 播放 WAV（不同时录放）
+
+```powershell
+# 先只开输入流录 10 秒（期间不开输出流），关掉输入流后再开输出流整段播放
+cargo run --release -p ycall-audio --example echo -- --record-play --seconds 10
+
+# 不开麦克风，直接播放 48 kHz 单声道 16-bit WAV（ticker 水位驱动 + 环形缓冲）
+cargo run --release -p ycall-audio --example echo -- --play capture48k.wav
+```
+
+- `--record-play --seconds N`：第一阶段 `AudioIo::start_capture_only` 只开输入流录 N 秒（N×50 帧；`--dump-48k` 可保存 `capture48k.wav`）；随后 Drop 采集流并等 200 ms 释放设备；第二阶段 `AudioIo::start_playback_only` + `AudioIo::spawn_ticker`（水位驱动）经环形缓冲 + 输出回调把刚录的 PCM 完整播放一遍。全部帧写入 ring 后调用 `begin_playback_drain()`（末尾排空时的短回调只补零、不算 underrun），ring 排空后立刻 `stop_output_stream()`。
+- `--play FILE.wav`：不打开输入流，只开输出流；要求 48 kHz / 单声道 / 16-bit PCM WAV，末帧不足 960 采样补零。
+- 两个模式结束时都会打印 `播放完成：写入 … 帧，underrun …`、输出回调耗时（平均/最大/超过缓冲一半次数）和 stream_errors。
+- `spawn_ticker` 的 `tick` 现在返回 `Option<[i16; 960]>`：`Some` 产帧；`None` 表示内容结束（ticker 线程退出），`--tone` 和实时 Mixer 会一直返回 `Some`。
