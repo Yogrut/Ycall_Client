@@ -24,9 +24,11 @@
 //! playout delay.
 
 use crate::codec::{FRAME_SAMPLES, VoiceEncoder};
+use crate::dump::{DumpCounters, DumpHandle};
 use crate::mixer::{Mixer, MixerConfig, MixerStats, MixerTotals};
 use crate::session::{AudioFrame, VoiceSession};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -404,6 +406,9 @@ impl PttGate {
 /// One frame ready to encode & send (carries its capture-clock seq/ts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OutgoingFrame {
+    /// Monotonic capture-frame index (0, 1, 2, …; not sent on the wire). Used
+    /// by `--dump-sent` to place each frame on the capture clock.
+    index: u32,
     seq: u16,
     ts: u32,
     pcm: [i16; FRAME_SAMPLES],
@@ -440,6 +445,7 @@ impl SendScheduler {
         let index = self.next_index;
         self.next_index = self.next_index.wrapping_add(1);
         let current = OutgoingFrame {
+            index,
             seq: index as u16,
             ts: index.wrapping_mul(FRAME_SAMPLES as u32),
             pcm,
@@ -692,6 +698,14 @@ pub struct CallConfig {
     pub device_stall_timeout: Duration,
     /// No-callback watchdog is disabled for this long after the call goes Live.
     pub device_stall_grace: Duration,
+    /// Diagnostic: write every frame handed to the Opus encoder (pre-roll and
+    /// PTT/VAD-released frames included; skipped frames zero-filled on the
+    /// capture clock) as a 48 kHz mono 16-bit WAV. Written by a dedicated
+    /// thread behind a bounded queue.
+    pub dump_sent: Option<PathBuf>,
+    /// Diagnostic: write every mixed frame handed to the playback ring as a
+    /// 48 kHz mono 16-bit WAV (dedicated writer thread + bounded queue).
+    pub dump_mix: Option<PathBuf>,
 }
 
 impl Default for CallConfig {
@@ -704,6 +718,8 @@ impl Default for CallConfig {
             ptt_release_delay_ms: DEFAULT_PTT_RELEASE_DELAY_MS,
             device_stall_timeout: DEFAULT_DEVICE_STALL_TIMEOUT,
             device_stall_grace: DEFAULT_DEVICE_STALL_GRACE,
+            dump_sent: None,
+            dump_mix: None,
         }
     }
 }
@@ -746,6 +762,16 @@ pub struct CallStats {
     pub output_callbacks: u64,
     pub ptt_mode: bool,
     pub ptt_pressed: bool,
+    /// WAV frames written by `--dump-sent` (zero padding excluded).
+    pub dump_sent_frames: u64,
+    /// Frames dropped because the dump-sent queue was full.
+    pub dump_sent_dropped: u64,
+    /// WAV frames written by `--dump-mix` (zero padding excluded).
+    pub dump_mix_frames: u64,
+    /// Frames dropped because the dump-mix queue was full.
+    pub dump_mix_dropped: u64,
+    /// Writer-side errors from either WAV dump (I/O, bad frame index, …).
+    pub dump_errors: u64,
     pub last_error: Option<String>,
 }
 
@@ -770,11 +796,17 @@ struct CallShared {
     pre_roll_flushed_frames: AtomicU64,
     current_input_rms: AtomicU32,
     max_input_rms_1s: AtomicU32,
+    dump_sent: Option<Arc<DumpCounters>>,
+    dump_mix: Option<Arc<DumpCounters>>,
     snapshot: Mutex<CallSnapshot>,
 }
 
 impl CallShared {
-    fn new(config: &CallConfig) -> Self {
+    fn new(
+        config: &CallConfig,
+        dump_sent: Option<Arc<DumpCounters>>,
+        dump_mix: Option<Arc<DumpCounters>>,
+    ) -> Self {
         let (stop_tx, _) = watch::channel(false);
         let _ = config;
         Self {
@@ -794,6 +826,8 @@ impl CallShared {
             pre_roll_flushed_frames: AtomicU64::new(0),
             current_input_rms: AtomicU32::new(0),
             max_input_rms_1s: AtomicU32::new(0),
+            dump_sent,
+            dump_mix,
             snapshot: Mutex::new(CallSnapshot::default()),
         }
     }
@@ -861,7 +895,29 @@ impl VoiceCall {
         A: CallAudio + 'static,
         F: FnOnce() -> Result<A, String> + Send + 'static,
     {
-        let shared = Arc::new(CallShared::new(&config));
+        // Diagnostic WAV dumps: counters live in CallShared; the handles own
+        // the writer threads and are finalized at teardown (or on drop).
+        let dump_sent_counters = config
+            .dump_sent
+            .as_ref()
+            .map(|_| Arc::new(DumpCounters::default()));
+        let dump_mix_counters = config
+            .dump_mix
+            .as_ref()
+            .map(|_| Arc::new(DumpCounters::default()));
+        let dump_sent_handle = match (&config.dump_sent, &dump_sent_counters) {
+            (Some(path), Some(counters)) => Some(DumpHandle::start_sent(path, counters.clone())?.0),
+            _ => None,
+        };
+        let dump_mix_handle = match (&config.dump_mix, &dump_mix_counters) {
+            (Some(path), Some(counters)) => Some(DumpHandle::start_mix(path, counters.clone())?.0),
+            _ => None,
+        };
+        let shared = Arc::new(CallShared::new(
+            &config,
+            dump_sent_counters,
+            dump_mix_counters,
+        ));
         if config.ptt_mode {
             shared.state.set_ptt_mode(true);
         }
@@ -875,6 +931,8 @@ impl VoiceCall {
                     identity,
                     config,
                     open_audio,
+                    dump_sent_handle,
+                    dump_mix_handle,
                 ) {
                     thread_shared.fail(&error);
                 }
@@ -975,6 +1033,30 @@ impl VoiceCall {
             output_callbacks: snapshot.output_callbacks,
             ptt_mode: shared.state.is_ptt_mode(),
             ptt_pressed: shared.state.is_ptt_pressed(),
+            dump_sent_frames: shared
+                .dump_sent
+                .as_ref()
+                .map_or(0, |c| c.frames.load(Ordering::Relaxed)),
+            dump_sent_dropped: shared
+                .dump_sent
+                .as_ref()
+                .map_or(0, |c| c.dropped.load(Ordering::Relaxed)),
+            dump_mix_frames: shared
+                .dump_mix
+                .as_ref()
+                .map_or(0, |c| c.frames.load(Ordering::Relaxed)),
+            dump_mix_dropped: shared
+                .dump_mix
+                .as_ref()
+                .map_or(0, |c| c.dropped.load(Ordering::Relaxed)),
+            dump_errors: shared
+                .dump_sent
+                .as_ref()
+                .map_or(0, |c| c.errors.load(Ordering::Relaxed))
+                + shared
+                    .dump_mix
+                    .as_ref()
+                    .map_or(0, |c| c.errors.load(Ordering::Relaxed)),
             last_error: self.last_error(),
         }
     }
@@ -1033,6 +1115,8 @@ fn supervise<A, F>(
     identity: Identity,
     config: CallConfig,
     open_audio: F,
+    dump_sent: Option<DumpHandle>,
+    dump_mix: Option<DumpHandle>,
 ) -> Result<(), String>
 where
     A: CallAudio + 'static,
@@ -1043,7 +1127,7 @@ where
         .build()
         .map_err(|error| format!("无法创建语音运行时：{error}"))?;
     runtime.block_on(supervise_async(
-        shared, connection, identity, config, open_audio,
+        shared, connection, identity, config, open_audio, dump_sent, dump_mix,
     ))
 }
 
@@ -1072,11 +1156,15 @@ async fn supervise_async<A, F>(
     identity: Identity,
     config: CallConfig,
     open_audio: F,
+    dump_sent_handle: Option<DumpHandle>,
+    dump_mix_handle: Option<DumpHandle>,
 ) -> Result<(), String>
 where
     A: CallAudio + 'static,
     F: FnOnce() -> Result<A, String> + Send + 'static,
 {
+    let dump_sent_sink = dump_sent_handle.as_ref().map(DumpHandle::sink);
+    let dump_mix_sink = dump_mix_handle.as_ref().map(DumpHandle::sink);
     if !shared.state.begin() {
         return Err(format!(
             "VoiceCall 状态异常：无法从 {} 开始",
@@ -1157,6 +1245,7 @@ where
     // ---- 5. Playback ticker (owns the Mixer; water-level driven). ---------
     let ticker_shared = shared.clone();
     let ticker_audio = audio.clone();
+    let mut dump_mix_tick: u64 = 0;
     let ticker = audio
         .spawn_ticker(Box::new(move || {
             if ticker_shared.is_stopping() {
@@ -1164,6 +1253,10 @@ where
             }
             let deafened = ticker_shared.state.is_deafened();
             let frame = pump.tick(Instant::now(), deafened);
+            if let Some(sink) = &dump_mix_sink {
+                sink.mix(dump_mix_tick, &frame);
+            }
+            dump_mix_tick = dump_mix_tick.wrapping_add(1);
             let audio_stats = ticker_audio.stats();
             ticker_shared.publish(&pump, &audio_stats);
             Some(frame)
@@ -1281,6 +1374,9 @@ where
                     }
                 }
                 for outgoing in frames {
+                    if let Some(sink) = &dump_sent_sink {
+                        sink.sent(outgoing.index, &outgoing.pcm);
+                    }
                     match encoder.encode(&outgoing.pcm) {
                         Ok(packet) => {
                             match send_session
@@ -1417,6 +1513,14 @@ where
     send_task.abort();
     let _ = recv_task.await;
     let _ = send_task.await;
+    // Finalize the diagnostic WAV dumps after both producers have stopped.
+    // The sent dump is zero-padded up to the capture-clock end.
+    if let Some(handle) = dump_sent_handle {
+        handle.finish(Some(shared.capture_frames.load(Ordering::Relaxed)));
+    }
+    if let Some(handle) = dump_mix_handle {
+        handle.finish(None);
+    }
     drop(session);
     outcome
 }
@@ -1922,6 +2026,8 @@ mod tests {
         assert_eq!(config.device_stall_grace, Duration::from_secs(3));
         assert_eq!(DEFAULT_VAD_RMS_THRESHOLD, 60);
         assert_eq!(DEFAULT_PTT_RELEASE_DELAY_MS, 100);
+        assert!(config.dump_sent.is_none());
+        assert!(config.dump_mix.is_none());
     }
 
     #[test]

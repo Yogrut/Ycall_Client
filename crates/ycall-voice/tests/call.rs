@@ -1007,3 +1007,152 @@ async fn watchdog_fails_a_stalled_input_after_the_startup_grace() {
     assert!(error.contains("没有回调"), "reason: {error}");
     call.stop();
 }
+
+// ---------------------------------------------------------------------------
+// 5c diagnostics: --dump-sent / --dump-mix WAV dumps
+// ---------------------------------------------------------------------------
+
+fn read_wav_samples(path: &std::path::Path) -> Vec<i16> {
+    let bytes = std::fs::read(path).expect("read wav");
+    assert!(bytes.len() >= 44, "wav too short: {}", bytes.len());
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(&bytes[36..40], b"data");
+    let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    assert_eq!(data_len, bytes.len() - 44, "data chunk size");
+    assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 1, "mono");
+    assert_eq!(
+        u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+        48_000
+    );
+    assert_eq!(u16::from_le_bytes([bytes[34], bytes[35]]), 16);
+    bytes[44..]
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect()
+}
+
+fn wav_frame(samples: &[i16], frame: usize) -> &[i16] {
+    &samples[frame * FRAME_SAMPLES..(frame + 1) * FRAME_SAMPLES]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn dump_sent_and_mix_wavs_over_real_server() {
+    let p = prepare_two_clients().await;
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ycall-dump-it-{stamp}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sent_path = dir.join("sent.wav");
+    let mix_path = dir.join("mix.wav");
+    let config = CallConfig {
+        dump_sent: Some(sent_path.clone()),
+        dump_mix: Some(mix_path.clone()),
+        ..CallConfig::default()
+    };
+    let call = VoiceCall::start(p.conn_a.clone(), p.identity_a, config, move || {
+        Ok::<FakeAudio, String>(fake_for_call.clone())
+    })
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+    let session_b = attach_raw_peer_b(&p.conn_b, &p.identity_b, &p.server_id).await;
+
+    // Capture schedule: 0..=19 quiet, 20..=25 loud, 26..=45 quiet.
+    for index in 0..20u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    for index in 20..=25u64 {
+        push_frame(&fake, tone_frame(index)).await;
+    }
+    for index in 26..=45u64 {
+        push_frame(&fake, quiet_tone(index)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // B -> A audio so the mix dump contains real PCM, not only silence.
+    let mut encoder_b = VoiceEncoder::new().unwrap();
+    for seq in 0..12u16 {
+        let packet = encoder_b.encode(&tone_frame(u64::from(seq))).unwrap();
+        session_b
+            .send_audio(seq, u32::from(seq) * 960, &packet)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let before = call.stats();
+    assert_eq!(before.capture_frames, 46, "captured frames before stop");
+    assert!(before.recv_frames > 0, "B's audio should reach A");
+    call.stop();
+    let stats = call.stats();
+    assert_eq!(stats.dump_errors, 0, "dump writer errors");
+    assert_eq!(stats.dump_sent_dropped, 0);
+    assert_eq!(stats.dump_mix_dropped, 0);
+
+    // ---- sent WAV: capture-clock aligned, pre-roll included, gaps zero ----
+    let sent = read_wav_samples(&sent_path);
+    assert_eq!(
+        sent.len(),
+        46 * FRAME_SAMPLES,
+        "sent WAV length must equal the captured frame count"
+    );
+    let all_zero = |frame: usize| wav_frame(&sent, frame).iter().all(|&s| s == 0);
+    for frame in 0..17 {
+        assert!(all_zero(frame), "frame {frame} should be zero-filled");
+    }
+    // Pre-roll: the three quiet frames before the first loud frame are dumped.
+    for frame in 17..=19 {
+        assert_eq!(wav_frame(&sent, frame), &quiet_tone(frame as u64));
+    }
+    for frame in 20..=25 {
+        assert_eq!(
+            wav_frame(&sent, frame),
+            &tone_frame(frame as u64),
+            "spoken frame {frame}"
+        );
+    }
+    for frame in 26..=40 {
+        assert_eq!(
+            wav_frame(&sent, frame),
+            &quiet_tone(frame as u64),
+            "hangover frame {frame}"
+        );
+    }
+    for frame in 41..46 {
+        assert!(
+            all_zero(frame),
+            "suppressed frame {frame} should be zero-filled"
+        );
+    }
+    assert_eq!(
+        stats.dump_sent_frames, 24,
+        "4 onset (3 pre-roll + current) + 5 loud + 15 hangover"
+    );
+    assert_eq!(stats.sent_frames, 24);
+
+    // ---- mix WAV: frames handed to the playback ring, incl. B's audio -----
+    let mix = read_wav_samples(&mix_path);
+    assert_eq!(mix.len() % FRAME_SAMPLES, 0);
+    assert_eq!(
+        mix.len() / FRAME_SAMPLES,
+        stats.dump_mix_frames as usize,
+        "mix WAV frame count must match the reported tick count"
+    );
+    assert!(
+        stats.dump_mix_frames > 30,
+        "mix ticks: {}",
+        stats.dump_mix_frames
+    );
+    let nonzero = mix.iter().filter(|&&sample| sample != 0).count();
+    assert!(nonzero > 0, "mix dump should contain B's decoded audio");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    session_b.close();
+}

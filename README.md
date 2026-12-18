@@ -172,3 +172,14 @@ cargo test -p ycall-voice --test call -- --ignored --nocapture
 - **新增 `CallStats` 字段**：`vad_suppressed_frames`、`ptt_released_frames`、`pre_roll_flushed_frames`、`current_input_rms`、`max_input_rms_1s`、`input_callbacks`、`output_callbacks`、`ptt_mode`、`ptt_pressed`。
 - **默认值**：VAD 阈值 60 / hangover 15 帧 / 预滚 3 帧；PTT 释放延迟 100 ms；watchdog 2 s、宽限 3 s。
 - 单测（`crates/ycall-voice/src/call.rs`）：VAD 阈值与 hangover、预滚（首个包为低音量预滚帧、seq `2,3,4,5` 连续；长静音后 `38,39,40,41`）、PTT 释放延迟（100 ms = 5 帧、40 ms = 2 帧、0 = immediate）、PTT 预滚、RMS 滑窗、mute 优先于 PTT、默认值、流错误分类；`ycall-audio::devices` 名称解析。集成测试（ignored，真实服务端 + FakeAudio）新增 VAD 预滚/新说话段、PTT、流错误、输出/输入 watchdog 场景。
+
+## 语音通话 5c：诊断 WAV dump（`--dump-sent` / `--dump-mix`）
+
+`call` 示例新增两个诊断开关（5b 的 `--no-vad` 等开关全部保留）：
+
+- **`--dump-sent FILE.wav`**：把**实际送进 Opus 编码器**的 48 kHz 单声道帧按顺序写成 16-bit PCM WAV（20 ms/帧 = 960 采样，96 KB/s）。含**预滚帧**、VAD hangover 帧、PTT 按下/释放保持帧；被 VAD 或 mute 跳过的帧按采集帧号 `frame_index * 960` **零填充**保持时间对齐（`OutgoingFrame.index` 单调帧号）；结束时补齐到最后采集帧（`capture_frames`）。所以 WAV 第 i 帧对应采集时钟第 i 帧。
+- **`--dump-mix FILE.wav`**：把**混音后交给播放环形缓冲**的 PCM 写成同格式 WAV；ticker 每产出一帧写一帧（含 deafen 的零帧、无 speaker 的静音帧）；若 tick 序号跳空（如队列满丢帧）零填充，时间轴不压缩。
+- **写入方式**：发送任务 / ticker 只做 `try_send` 到**有界队列（256 帧）**，由独立 writer 线程（`ycall-dump-sent` / `ycall-dump-mix`）做字节序转换与文件 I/O；**不碰音频回调**（回调仍不加锁、不分配、不写文件）。队列满丢帧计入 `dump_*_dropped`，I/O/乱序计入 `dump_errors`。
+- **`CallStats` 新字段**：`dump_sent_frames`、`dump_sent_dropped`、`dump_mix_frames`、`dump_mix_dropped`、`dump_errors`；`call` 每秒行尾部（启用时）打印 `dump sent N 帧（丢 D）/ mix M 帧（丢 D）/ 错误 E`，结束总结打印文件路径与总计数。两个参数不能指向同一个文件；无法创建文件时 `VoiceCall::start` 直接报错。
+- 用法：`call.exe ... --dump-sent D:\logs\alice-sent.wav --dump-mix D:\logs\alice-mix.wav`。
+- **测试**：`dump.rs` 单测（sent 零填充 + 尾部补齐、mix 跳 tick 零填充、乱序跳过、坏路径）；ignored 集成测试 `dump_sent_and_mix_wavs_over_real_server`（真实服务端 + FakeAudio：sent WAV 帧数=采集 46，0..17 零、17..19 预滚原帧、20..25 语音、26..40 hangover、41..45 零、`dump_sent_frames=24`；mix WAV 帧数=ticks 且含 B 的音频）。

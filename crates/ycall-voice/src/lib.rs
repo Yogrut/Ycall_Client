@@ -3,6 +3,7 @@
 //! and a simple slot mixer. Audio devices are out of scope.
 pub mod call;
 pub mod codec;
+mod dump;
 pub mod fake_audio;
 pub mod jitter;
 pub mod mixer;

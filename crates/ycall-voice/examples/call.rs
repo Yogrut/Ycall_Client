@@ -11,6 +11,10 @@
 //! `--ptt` (hold SPACE to talk), `--no-vad`, `--vad-threshold N`,
 //! `--vad-hangover-ms N`, `--ptt-release-ms N`.
 //!
+//! 5c options: `--dump-sent FILE.wav` (frames actually handed to the Opus
+//! encoder, pre-roll included, skipped frames zero-filled on the capture
+//! clock) and `--dump-mix FILE.wav` (mixed PCM handed to the playback ring).
+//!
 //! Flow: Connection → Join voice channel → `Command::Voice` → VoiceCall
 //! observes the Connection's `voice_endpoint` event → Noise handshake →
 //! `controls{send:true,receive:true}` → `AudioIo` capture/playback + ticker.
@@ -57,6 +61,8 @@ struct Args {
     vad_threshold: u16,
     vad_hangover_ms: u32,
     ptt_release_ms: u32,
+    dump_sent: Option<std::path::PathBuf>,
+    dump_mix: Option<std::path::PathBuf>,
 }
 
 #[cfg(windows)]
@@ -83,6 +89,8 @@ fn parse_args() -> Result<Args, String> {
     let mut vad_threshold = ycall_voice::call::DEFAULT_VAD_RMS_THRESHOLD;
     let mut vad_hangover_ms = 300u32;
     let mut ptt_release_ms = ycall_voice::call::DEFAULT_PTT_RELEASE_DELAY_MS;
+    let mut dump_sent: Option<std::path::PathBuf> = None;
+    let mut dump_mix: Option<std::path::PathBuf> = None;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
     while index < raw.len() {
@@ -148,12 +156,25 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("--ptt-release-ms 需要整数：{value}"))?;
             }
+            "--dump-sent" => {
+                dump_sent = Some(
+                    raw.get(index)
+                        .ok_or("--dump-sent 缺少 WAV 文件路径")?
+                        .into(),
+                );
+                index += 1;
+            }
+            "--dump-mix" => {
+                dump_mix = Some(raw.get(index).ok_or("--dump-mix 缺少 WAV 文件路径")?.into());
+                index += 1;
+            }
             "--help" | "-h" => {
                 println!(
                     "用法: call --server http://HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
                      \x20      [--data-dir DIR] [--seconds N]\n\
                      \x20      [--list-devices] [--input-device NAME] [--output-device NAME]\n\
-                     \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]"
+                     \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]\n\
+                     \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav]"
                 );
                 std::process::exit(0);
             }
@@ -175,7 +196,14 @@ fn parse_args() -> Result<Args, String> {
             vad_threshold,
             vad_hangover_ms,
             ptt_release_ms,
+            dump_sent,
+            dump_mix,
         });
+    }
+    if let (Some(sent), Some(mix)) = (&dump_sent, &dump_mix)
+        && sent == mix
+    {
+        return Err("--dump-sent 与 --dump-mix 不能指向同一个文件".into());
     }
     let server = server.ok_or("缺少 --server")?;
     let server = ycall_core::origin(&server)?;
@@ -201,6 +229,8 @@ fn parse_args() -> Result<Args, String> {
         vad_threshold,
         vad_hangover_ms,
         ptt_release_ms,
+        dump_sent,
+        dump_mix,
     })
 }
 
@@ -268,6 +298,18 @@ async fn run_async() -> Result<(), String> {
         println!(
             "发送模式: VAD —— 帧 RMS ≥ {} i16 才发送，hangover {} ms，预滚 3 帧（--no-vad 关闭）",
             args.vad_threshold, args.vad_hangover_ms
+        );
+    }
+    if let Some(path) = &args.dump_sent {
+        println!(
+            "诊断 dump-sent: {}（实际送进 Opus 编码器的 48 kHz mono 帧；预滚含在内，跳过的静音按采集时钟补零）",
+            path.display()
+        );
+    }
+    if let Some(path) = &args.dump_mix {
+        println!(
+            "诊断 dump-mix: {}（混音后交给播放环形缓冲的 48 kHz mono PCM）",
+            path.display()
         );
     }
 
@@ -349,6 +391,8 @@ async fn run_async() -> Result<(), String> {
         vad,
         ptt_mode: args.ptt,
         ptt_release_delay_ms: args.ptt_release_ms,
+        dump_sent: args.dump_sent.clone(),
+        dump_mix: args.dump_mix.clone(),
         ..CallConfig::default()
     };
     let audio_config = ycall_audio::AudioConfig {
@@ -423,6 +467,7 @@ async fn run_async() -> Result<(), String> {
                 last_report.elapsed().as_secs_f64(),
                 &previous,
                 &current,
+                args.dump_sent.is_some() || args.dump_mix.is_some(),
             );
             previous = current;
             last_report = Instant::now();
@@ -466,6 +511,22 @@ async fn run_async() -> Result<(), String> {
                 final_stats.underruns,
                 final_stats.stream_errors,
             );
+            if args.dump_sent.is_some() || args.dump_mix.is_some() {
+                println!(
+                    "诊断 dump: sent {} 帧（丢弃 {}）/ mix {} 帧（丢弃 {}）/ 错误 {}；文件: dump-sent={} dump-mix={}",
+                    final_stats.dump_sent_frames,
+                    final_stats.dump_sent_dropped,
+                    final_stats.dump_mix_frames,
+                    final_stats.dump_mix_dropped,
+                    final_stats.dump_errors,
+                    args.dump_sent
+                        .as_ref()
+                        .map_or_else(|| "—".to_owned(), |path| path.display().to_string()),
+                    args.dump_mix
+                        .as_ref()
+                        .map_or_else(|| "—".to_owned(), |path| path.display().to_string()),
+                );
+            }
             Ok(())
         }
     }
@@ -477,6 +538,7 @@ fn print_stats(
     delta_seconds: f64,
     previous: &ycall_voice::CallStats,
     current: &ycall_voice::CallStats,
+    dump_enabled: bool,
 ) {
     let sent_delta = current.sent_frames.saturating_sub(previous.sent_frames);
     let recv_delta = current.recv_frames.saturating_sub(previous.recv_frames);
@@ -496,8 +558,20 @@ fn print_stats(
     } else {
         "VAD".to_owned()
     };
+    let dump_suffix = if dump_enabled {
+        format!(
+            " | dump sent {} 帧（丢 {}）/ mix {} 帧（丢 {}）/ 错误 {}",
+            current.dump_sent_frames,
+            current.dump_sent_dropped,
+            current.dump_mix_frames,
+            current.dump_mix_dropped,
+            current.dump_errors,
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC {} / FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {} | mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC {} / FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {} | mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{}",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -533,6 +607,7 @@ fn print_stats(
         current.vad_suppressed_frames,
         current.ptt_released_frames,
         current.pre_roll_flushed_frames,
+        dump_suffix,
     );
 }
 
