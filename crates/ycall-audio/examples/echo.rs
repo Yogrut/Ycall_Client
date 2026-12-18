@@ -78,6 +78,7 @@ fn run() -> Result<(), String> {
         println!("输入设备: {}", input.name);
         println!("  原生 {} Hz / {} ch", input.sample_rate, input.channels);
         println!("  路径: {}", input.route);
+        print_config_details(io.input_config_details());
     } else {
         println!("输入设备: （未打开；--tone 不使用麦克风）");
     }
@@ -85,6 +86,7 @@ fn run() -> Result<(), String> {
         println!("输出设备: {}", output.name);
         println!("  原生 {} Hz / {} ch", output.sample_rate, output.channels);
         println!("  路径: {}", output.route);
+        print_config_details(io.output_config_details());
     } else {
         println!("输出设备: （未打开）");
     }
@@ -540,6 +542,7 @@ fn run_record_play(args: &Args) -> Result<(), String> {
             input.name, input.sample_rate, input.channels
         );
         println!("  路径: {}", input.route);
+        print_config_details(capture_io.input_config_details());
     }
     println!("第一阶段：只开输入流（不打开输出流），录 {seconds} 秒…");
     let mut recorded: Vec<[i16; FRAME_SAMPLES]> = Vec::with_capacity(total_frames);
@@ -663,6 +666,7 @@ fn play_frames(frames: Vec<[i16; ycall_audio::FRAME_SAMPLES]>) -> Result<(), Str
             output.name, output.sample_rate, output.channels
         );
         println!("  路径: {}", output.route);
+        print_config_details(io.output_config_details());
     }
     println!(
         "播放 {} 帧 = {:.3}s（48 kHz mono；环形缓冲 + 输出回调，ticker 水位驱动）",
@@ -731,6 +735,13 @@ fn play_frames(frames: Vec<[i16; ycall_audio::FRAME_SAMPLES]>) -> Result<(), Str
     print_callback_timing(&io);
     print_stream_errors(&io);
     Ok(())
+}
+
+#[cfg(windows)]
+fn print_config_details(details: &str) {
+    for line in details.lines() {
+        println!("  {line}");
+    }
 }
 
 #[cfg(windows)]

@@ -81,7 +81,7 @@ cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --
 ## 音频设备层（ycall-audio，仅 Windows）
 
 - 使用 cpal 0.18.2（WASAPI 共享模式）打开默认输入/输出设备；内部统一为 48 kHz 单声道 i16、20 ms（960 采样）帧。
-- **设备路径**：先查 `supported_input_configs` / `supported_output_configs` 里是否直接支持 48000 Hz（单声道优先），有就请求该配置（不建重采样器）；没有就用默认配置 + **rubato 5.1.1 `Fft`**（固定比例）在回调里重采样（44100/96000 等）。
+- **设备配置选择**（纯逻辑 `config.rs::pick_config`，单测）：① 默认配置采样率已是 48000 Hz → 直接用默认配置（保持系统混音格式，不走自动转换）；② 否则在含 48 kHz 的 supported 配置里按格式优先级 **F32 > I32 > I16** 选（F64/I64/I24 仅在无更好格式时用；I8/U8/U16/U24/U32/U64/未知格式一律不选），同一格式下 mono 优先、再按列表顺序；③ 没有可用的 48 kHz 配置 → 回退默认配置 + **rubato 5.1.1 `Fft`** 重采样。echo 启动时会打印输入/输出各自的默认配置、完整 `supported_*_configs` 列表（声道、采样率范围、格式）和最终选中的配置/格式。
 - 采集回调：声道平均 → 采样格式转换 →（必要时）重采样 → **80 Hz 二阶 Butterworth 高通**（直流/次声阻断）→ 960 帧 → 无锁有界队列（容量 10 帧；满了丢最旧的并计数）。编码线程从队列取帧。
 - 高通滤波器（`filter.rs`，RBJ 双二阶、Q=1/√2，f64 系数与状态，Direct Form II Transposed）在 `CapturePipeline` 创建时建好，逐样本处理不分配、不加锁；麦克风刚打开时的数秒 DC/次声瞬态（RMS 最高约 0.3）会被压掉，1 kHz 衰减约 0.000 dB。可用 `echo --no-highpass` 关闭做对比。
 - 播放：环形缓冲 6 帧、启动预填 3 帧（目标水位）；输出回调从 ring 取样本，空了补零并记一次 `underrun`。`AudioIo::spawn_ticker` 每约 5 ms 醒一次，**只在水位低于目标时才调用 `tick()` 产一帧写入 ring**（水位驱动，不再用固定 20 ms 自走时钟，避免系统定时器与声卡时钟漂移）。

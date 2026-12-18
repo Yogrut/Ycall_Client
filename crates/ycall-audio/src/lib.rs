@@ -2,6 +2,7 @@
 //! from a 48 kHz mono ring buffer. Only the Windows backend touches devices.
 //! The pure conversion/buffer logic builds and is tested on every platform.
 
+pub mod config;
 pub mod convert;
 pub mod filter;
 pub mod ring;

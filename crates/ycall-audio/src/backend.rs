@@ -249,49 +249,130 @@ fn min_or_zero(value: u32) -> u32 {
 struct Chosen {
     config: SupportedStreamConfig,
     route: String,
+    /// Multi-line diagnostics: default config, full supported-config list and
+    /// the finally chosen config/format.
+    details: String,
 }
 
-/// Prefer a configuration that natively supports 48000 Hz (mono first), so no
-/// resampler is needed. Otherwise fall back to the default configuration and
-/// resample in the callback.
-fn pick_config(
+fn format_kind(format: SampleFormat) -> crate::config::SampleFormatKind {
+    use crate::config::SampleFormatKind as K;
+    match format {
+        SampleFormat::F32 => K::F32,
+        SampleFormat::F64 => K::F64,
+        SampleFormat::I32 => K::I32,
+        SampleFormat::I16 => K::I16,
+        SampleFormat::I24 => K::I24,
+        SampleFormat::I64 => K::I64,
+        SampleFormat::I8 => K::I8,
+        SampleFormat::U8 => K::U8,
+        SampleFormat::U16 => K::U16,
+        SampleFormat::U24 => K::U24,
+        SampleFormat::U32 => K::U32,
+        SampleFormat::U64 => K::U64,
+        _ => K::Other,
+    }
+}
+
+/// Map cpal's device config data into the pure `config::pick_config` logic
+/// and build the chosen `SupportedStreamConfig`, its route string and a
+/// diagnostics report (default config, full supported list, chosen config).
+fn resolve_config(
     ranges: Result<Vec<cpal::SupportedStreamConfigRange>, cpal::Error>,
     default: Result<SupportedStreamConfig, cpal::Error>,
     what: &str,
+    kind: &str,
 ) -> Result<Chosen, String> {
-    let mut candidates: Vec<cpal::SupportedStreamConfigRange> = Vec::new();
-    if let Ok(ranges) = ranges {
-        for range in ranges {
-            if range.min_sample_rate() <= 48_000 && range.max_sample_rate() >= 48_000 {
-                candidates.push(range);
-            }
-        }
-    }
-    let preferred = candidates
-        .iter()
-        .find(|range| range.channels() == 1)
-        .cloned()
-        .or_else(|| candidates.into_iter().next());
-    if let Some(range) = preferred {
-        let config = range.with_sample_rate(48_000);
-        let channels = config.channels();
-        let route = if channels == 1 {
-            format!("{what}: supported 48000 Hz mono 直连（无重采样）")
-        } else {
-            format!("{what}: supported 48000 Hz / {channels}ch 直连（无重采样，声道平均→单声道）")
-        };
-        return Ok(Chosen { config, route });
-    }
+    use crate::config::{self, SelectionSource};
 
-    let config = default.map_err(|error| format!("无法获取默认{what}配置：{error}"))?;
+    let ranges = ranges.unwrap_or_default();
+    let default_ok = default.as_ref().ok().copied();
+    let default_view = default_ok.map(|d| config::DefaultConfig {
+        channels: d.channels(),
+        sample_rate: d.sample_rate(),
+        sample_format: format_kind(d.sample_format()),
+    });
+    let range_views: Vec<config::ConfigRange> = ranges
+        .iter()
+        .map(|r| config::ConfigRange {
+            channels: r.channels(),
+            min_sample_rate: r.min_sample_rate(),
+            max_sample_rate: r.max_sample_rate(),
+            sample_format: format_kind(r.sample_format()),
+        })
+        .collect();
+    let selection = config::pick_config(&range_views, default_view.as_ref())
+        .ok_or_else(|| format!("{what}: 没有可用的音频配置（无默认配置也无支持配置）"))?;
+
+    let (config, source_label) = match selection.source {
+        SelectionSource::Default => {
+            let config = default.map_err(|error| format!("无法获取默认{what}配置：{error}"))?;
+            (config, "默认配置".to_owned())
+        }
+        SelectionSource::Supported(index) => {
+            let config = ranges[index].with_sample_rate(selection.sample_rate);
+            (config, format!("supported_{kind}_configs[{index}]"))
+        }
+    };
     let rate = config.sample_rate();
     let channels = config.channels();
-    let route = if rate == 48_000 {
-        format!("{what}: 默认 48000 Hz / {channels}ch（无重采样）")
-    } else {
-        format!("{what}: 默认 {rate} Hz / {channels}ch → rubato Fft 重采样 → 48000 Hz 单声道")
+    let format_name = format_kind(config.sample_format()).name();
+
+    let route = match selection.source {
+        SelectionSource::Default => {
+            if rate == 48_000 {
+                format!(
+                    "{what}: 默认 48000 Hz / {channels}ch / {format_name}（无重采样，保持系统混音格式）"
+                )
+            } else {
+                format!(
+                    "{what}: 默认 {rate} Hz / {channels}ch / {format_name} → rubato Fft 重采样 → 48000 Hz 单声道"
+                )
+            }
+        }
+        SelectionSource::Supported(_) => {
+            if channels == 1 {
+                format!("{what}: supported 48000 Hz mono / {format_name} 直连（无重采样）")
+            } else {
+                format!(
+                    "{what}: supported 48000 Hz / {channels}ch / {format_name} 直连（无重采样，声道平均→单声道）"
+                )
+            }
+        }
     };
-    Ok(Chosen { config, route })
+
+    let mut details = String::new();
+    match default_ok {
+        Some(d) => details.push_str(&format!(
+            "默认配置: {} Hz / {} ch / {}\n",
+            d.sample_rate(),
+            d.channels(),
+            format_kind(d.sample_format()).name()
+        )),
+        None => details.push_str("默认配置: （获取失败）\n"),
+    }
+    details.push_str(&format!(
+        "supported_{kind}_configs（{} 项）:\n",
+        ranges.len()
+    ));
+    for (index, range) in ranges.iter().enumerate() {
+        details.push_str(&format!(
+            "  [{index}] {} ch, {}–{} Hz, {}\n",
+            range.channels(),
+            range.min_sample_rate(),
+            range.max_sample_rate(),
+            format_kind(range.sample_format()).name()
+        ));
+    }
+    details.push_str(&format!(
+        "最终选中: {source_label} → {} Hz / {} ch / {}\n",
+        rate, channels, format_name
+    ));
+
+    Ok(Chosen {
+        config,
+        route,
+        details,
+    })
 }
 
 fn build_input_dispatched(
@@ -481,6 +562,8 @@ pub struct AudioIo {
     config: AudioConfig,
     input_info: Option<DeviceInfo>,
     output_info: Option<DeviceInfo>,
+    input_config_details: String,
+    output_config_details: String,
     input_delay_frames: usize,
     output_delay_frames: usize,
     _input_stream: Option<cpal::platform::Stream>,
@@ -516,16 +599,18 @@ impl AudioIo {
 
         let mut input_info = None;
         let mut input_stream = None;
+        let mut input_config_details = String::new();
         let mut input_delay_frames = 0usize;
         if open_input {
             let device = host
                 .default_input_device()
                 .ok_or_else(|| "找不到默认输入设备".to_owned())?;
             let name = device.to_string();
-            let pick = pick_config(
+            let pick = resolve_config(
                 device.supported_input_configs().map(|iter| iter.collect()),
                 device.default_input_config(),
                 "输入",
+                "input",
             )?;
             let rate = pick.config.sample_rate();
             let channels = pick.config.channels();
@@ -533,6 +618,7 @@ impl AudioIo {
             let pipeline = CapturePipeline::with_options(rate, channels, config.capture_highpass)?;
             input_delay_frames = pipeline.resampler_delay_frames();
             let mut route = pick.route;
+            input_config_details = pick.details;
             if input_delay_frames > 0 {
                 route.push_str(&format!("；重采样延迟 {input_delay_frames} 帧"));
             }
@@ -558,16 +644,18 @@ impl AudioIo {
 
         let mut output_info = None;
         let mut output_stream = None;
+        let mut output_config_details = String::new();
         let mut output_delay_frames = 0usize;
         if open_output {
             let device = host
                 .default_output_device()
                 .ok_or_else(|| "找不到默认输出设备".to_owned())?;
             let name = device.to_string();
-            let pick = pick_config(
+            let pick = resolve_config(
                 device.supported_output_configs().map(|iter| iter.collect()),
                 device.default_output_config(),
                 "输出",
+                "output",
             )?;
             let rate = pick.config.sample_rate();
             let channels = pick.config.channels();
@@ -575,6 +663,7 @@ impl AudioIo {
             let pipeline = PlaybackPipeline::new(rate, channels)?;
             output_delay_frames = pipeline.resampler_delay_frames();
             let mut route = pick.route;
+            output_config_details = pick.details;
             if output_delay_frames > 0 {
                 route.push_str(&format!("；重采样延迟 {output_delay_frames} 帧"));
             }
@@ -603,6 +692,8 @@ impl AudioIo {
             config,
             input_info,
             output_info,
+            input_config_details,
+            output_config_details,
             input_delay_frames,
             output_delay_frames,
             _input_stream: input_stream,
@@ -674,6 +765,18 @@ impl AudioIo {
 
     pub fn output_info(&self) -> Option<&DeviceInfo> {
         self.output_info.as_ref()
+    }
+
+    /// Multi-line diagnostics for the input stream: default config, full
+    /// `supported_input_configs` list and the finally chosen config/format.
+    /// Empty when the input stream was not opened.
+    pub fn input_config_details(&self) -> &str {
+        &self.input_config_details
+    }
+
+    /// Same as `input_config_details`, for the output stream.
+    pub fn output_config_details(&self) -> &str {
+        &self.output_config_details
     }
 
     pub fn input_resampler_delay_frames(&self) -> usize {
