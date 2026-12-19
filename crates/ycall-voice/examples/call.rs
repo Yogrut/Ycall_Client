@@ -469,6 +469,7 @@ async fn run_async() -> Result<(), String> {
                 &current,
                 args.dump_sent.is_some() || args.dump_mix.is_some(),
             );
+            print_latency(&current);
             previous = current;
             last_report = Instant::now();
         }
@@ -500,7 +501,7 @@ async fn run_async() -> Result<(), String> {
         }
         None => {
             println!(
-                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC {}，FEC {}；underrun {}；stream_errors {}",
+                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC {}，FEC {}；underrun {}；stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）",
                 final_stats.sent_frames,
                 final_stats.recv_frames,
                 final_stats.mixer_totals.late,
@@ -510,6 +511,9 @@ async fn run_async() -> Result<(), String> {
                 final_stats.mixer_totals.fec_recovered,
                 final_stats.underruns,
                 final_stats.stream_errors,
+                final_stats.stream_errors_xrun,
+                final_stats.stream_errors_device_changed,
+                final_stats.stream_errors_other,
             );
             if args.dump_sent.is_some() || args.dump_mix.is_some() {
                 println!(
@@ -571,7 +575,7 @@ fn print_stats(
         String::new()
     };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC {} / FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {} | mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{}",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC {} / FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{}",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -588,6 +592,7 @@ fn print_stats(
         target,
         current.jitter_buffered_packets,
         current.jitter_buffered_packets_max,
+        current.jitter_buffered_packets_max_speaker,
         current.ring_level_frames,
         current.ring_level_min_frames,
         current.ring_level_max_frames,
@@ -597,6 +602,9 @@ fn print_stats(
         current.encode_errors,
         current.recv_errors,
         current.stream_errors,
+        current.stream_errors_xrun,
+        current.stream_errors_device_changed,
+        current.stream_errors_other,
         current.muted,
         current.deafened,
         current.current_input_rms,
@@ -609,6 +617,33 @@ fn print_stats(
         current.pre_roll_flushed_frames,
         dump_suffix,
     );
+}
+
+#[cfg(windows)]
+fn print_latency(current: &ycall_voice::CallStats) {
+    let rtt = match &current.rtt {
+        Some(rtt) => format!(
+            "{:.1} ms（min {:.1} / 平均 {:.1} / n={}）",
+            rtt.last_ms, rtt.min_ms, rtt.mean_ms, rtt.samples
+        ),
+        None => "—".to_owned(),
+    };
+    match &current.latency {
+        Some(lat) => println!(
+            "延迟估算: 端到端 ≈ {:.1} ms = {:.1}(采集帧) + {:.1}(采集回调) + {:.1}(采集重采样) + {:.1}(网络：本端到服务器 RTT/2) + {}(抖动目标) + {:.1}(播放水位) + {:.1}(输出回调) + {:.1}(输出重采样) | RTT {}",
+            lat.total_ms,
+            lat.capture_frame_ms,
+            lat.capture_callback_ms,
+            lat.capture_resample_ms,
+            lat.network_one_way_ms,
+            lat.jitter_target_ms,
+            lat.playback_ring_ms,
+            lat.output_callback_ms,
+            lat.output_resample_ms,
+            rtt,
+        ),
+        None => println!("延迟估算: 端到端 —（尚无远端音频或 RTT 样本）| RTT {}", rtt),
+    }
 }
 
 #[cfg(windows)]

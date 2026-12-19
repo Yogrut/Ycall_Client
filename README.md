@@ -183,3 +183,64 @@ cargo test -p ycall-voice --test call -- --ignored --nocapture
 - **`CallStats` 新字段**：`dump_sent_frames`、`dump_sent_dropped`、`dump_mix_frames`、`dump_mix_dropped`、`dump_errors`；`call` 每秒行尾部（启用时）打印 `dump sent N 帧（丢 D）/ mix M 帧（丢 D）/ 错误 E`，结束总结打印文件路径与总计数。两个参数不能指向同一个文件；无法创建文件时 `VoiceCall::start` 直接报错。
 - 用法：`call.exe ... --dump-sent D:\logs\alice-sent.wav --dump-mix D:\logs\alice-mix.wav`。
 - **测试**：`dump.rs` 单测（sent 零填充 + 尾部补齐、mix 跳 tick 零填充、乱序跳过、坏路径）；ignored 集成测试 `dump_sent_and_mix_wavs_over_real_server`（真实服务端 + FakeAudio：sent WAV 帧数=采集 46，0..17 零、17..19 预滚原帧、20..25 语音、26..40 hangover、41..45 零、`dump_sent_frames=24`；mix WAV 帧数=ticks 且含 B 的音频）。
+
+## 语音通话 5d-1（阶段一）：延迟观测（不改默认行为）
+
+分支 `feat/voice-latency`，基点 `fee75d0`。本阶段只加观测/统计/事件打印，**不改**默认参数（播放环目标 3 帧、抖动 base/min 60 ms、自适应系数 2.0、EWMA 16）、VAD/PTT/编码/缓冲算法。阶段二（参数开关、`--input-file`、`--fake-audio`、timing sidecar、`--dump-arrivals`、离线 trace 重放）尚未加入。
+
+### RTT 探测与每秒“延迟估算”
+
+- **RTT 探测**：supervisor 每 **1 s** 发一个加密 `PING`，9 字节载荷 = `[PING, token u64 BE]`；服务端现有逻辑把 `[1..9]` 原样回显、首字节改 `PONG`（**不改服务端**）。`VoiceSession::recv()` 遇到 9 字节 `PONG` 时先交给 `RttTracker` 匹配 token → RTT = now − send，再 `continue`（与旧行为相同：PONG 本来就被丢弃）。**保活 PING/PONG（token=0）完全不变**：`keepalive_payload()` 仍是全 0，`on_pong(0)` 直接忽略，不产生 RTT 样本（有单测）。未知/重复/过期 token 也忽略。`CallStats.rtt: Option<RttStats>`（last/min/mean ms、samples）。
+- **延迟估算** `CallStats.latency: Option<LatencyEstimate>`（`ycall_voice::LatencyEstimate`）：接收侧、单向、稳态期望值（缺远端音频的 jitter 目标或缺 RTT 时为 `None`）。`call` 示例在每秒统计行后打印：
+
+```
+延迟估算: 端到端 ≈ 178.0 ms = 20.0(采集帧) + 10.0(采集回调) + 6.7(采集重采样) + 1.5(网络：本端到服务器 RTT/2) + 60(抖动目标) + 58.0(播放水位) + 10.0(输出回调) + 0.0(输出重采样) | RTT 3.0 ms（min 2.1 / 平均 2.9 / n=14）
+```
+
+  - 六项必需：**采集帧 20 ms**（一帧凑满才编码；实际平均 ~10 ms，按 20 是保守上界）；**采集回调** = `input_callback_frames_last / input_sample_rate`；**网络单程 = 本端到服务器 RTT/2**（不是端到端真实单程：假设往返对称，且用本端 RTT 代表对端→服务器的路径；服务端与某一端同机时该端 RTT≈0，该项与“两端 RTT/2 之和”会失真）；**抖动目标** = `jitter_target_delay_ms`；**播放环水位** = `ring_level_frames × 20 ms`；**输出回调** = `output_callback_frames_last / output_sample_rate`。另计入 `AudioIo` 已暴露的**输入/输出重采样延迟**（48k 帧 /48 → ms，本机 44.1k 麦 ≈ 6.7 ms；48k 输出 0）。
+  - 不计（误差/盲区）：Opus 编解码耗时/算法延迟、服务端排队、接收/ticker 调度、Windows 音频引擎、ADC/DAC 硬件、OS 调度、Wi-Fi 省电等；绝对精度约 ±20–40 ms，适合相对比较。
+  - 报告模板必须含一行：**“两端 RTT/2 之和 = 本端A RTT/2 + 本端B RTT/2”**；并注明服务端与某一端同机（本机部署中服务端在主电脑 = alice 端）时该端 RTT≈0、两项都失真，不能当两端真实往返。
+  - `CallStats` 另增 `jitter_buffered_packets_max_speaker`（当前各 speaker 缓冲包数最大值；高水位事件用它）、`jitter_high_events` / `jitter_burst_events`。
+- **`CallAudioStats` 新字段**（Windows `AudioIo` 映射；FakeAudio 为 0）：`stream_errors_xrun/device_changed/other`、`stream_error_events_dropped`、`input_callback_frames_last`、`output_callback_frames_last`、`input_sample_rate`、`output_sample_rate`、`input_resampler_delay_frames`、`output_resampler_delay_frames`。
+
+### 播放环水位 min/max 修正
+
+- 之前 `record_level()` 只在 `prefill_silence()` / `write_frame()` 后调用；输出回调 `pipeline.fill()` 抽走数据后不记录，而 `stats().level_frames` 读实时 `queue.len()` → 会出现“当前值 < 记录的 min”。现在：
+  1. `PlaybackRing::stats()` 把实时 `live = queue.len()` 折进返回的 min/max：`min = min(recorded_min, live)`、`max = max(recorded_max, live)`，返回快照恒有 `level_min_frames ≤ level_frames ≤ level_max_frames`；
+  2. 输出回调 `pipeline.fill(...)` 之后调用 `playback.record_level()`（仅 `ArrayQueue::len` + 原子 min/max，无锁无分配）→ min 反映回调抽水后的真实低水位（旧日志 min 2.90 是虚高）。
+- 单测：`playback_ring_level_min_max_always_contain_the_current_level`（prefill 3 → 写 2 帧 → 反复读 480 样本，每步断言 min ≤ 当前 ≤ max；空环 0/0/0；drain 后 min 跟随）。
+- **验收改用相对护栏**：报告先列 G0 基线（用新统计量出的 `ring_level_min_frames`）；其他组 `min_g ≥ min_G0 − 1.0 帧`，且 `underrun == 0`。
+
+### stream_errors 分类计数 + 每次事件一行
+
+- 计数在 cpal error callback 内按 `stream_error_kind_code` 分类（`Xrun`=12、`DeviceChanged`=2、其余=other），原子自增；`AudioStats` / `CallAudioStats` 有分类字段，`CallStats.stream_errors_xrun/device_changed/other` 由 supervisor 每轮同步（**失败那一轮也先更新**，所以 Failed 后计数仍准确）；`stream_errors` 总数保留。`call` 每秒行显示 `stream_errors N（Xrun a / DeviceChanged b / 其他 c）`，结束汇总同。
+- 事件时间戳：`AudioIo` 在创建共享状态时记 `started_wall_ms`，`StreamErrorEvent.wall_unix_ms = started_wall_ms + elapsed_ms`（不改回调路径）；`CallStreamError` 同步带 `elapsed_ms` / `wall_unix_ms`。`FakeAudio::simulate_stream_error` 也记录实际 wall 时间并分类计数。
+- supervisor 每 50 ms 轮询 `stream_error_events()`，**每个新事件（含 Xrun/DeviceChanged）先打印一行再按原规则判定致命**（非 Xrun/DeviceChanged 仍立即 `Failed`，原因格式不变）：
+
+```
+[2026-12-19T17:00:01.234Z] stream_error: 输入流 Xrun（elapsed 2 ms）— 累计 Xrun=1 / DeviceChanged=0 / 其他=0；最近 RTT 3.0 ms（Live+42.3s）
+```
+
+  时间戳是**事件发生时间**（UTC 毫秒，`Z`；不写死本地偏移），带 `Live+秒` 与最近一次 RTT（无样本打 `—`）。事件日志溢出（`stream_error_events_dropped` 增加）另打印一行“事件日志溢出 N 条（按种类计数仍完整）”。
+- 时间格式：`wallclock::format_unix_ms_utc()`（纯函数、无新依赖；单测 epoch/闰日/跨年/毫秒）。
+
+### 抖动缓冲事件日志（高水位 + late/overflow 突增）
+
+- supervisor 每 50 ms 读 `CallSnapshot`：`jitter_buffered_packets_max_speaker`（**单 speaker 最大的当前缓冲包数**；`Mixer::max_speaker_buffered_packets()` 新方法；无 per-speaker 数据时回退合计并留 TODO）、`mixer_totals.late`、`mixer_totals.overflow_dropped`。纯逻辑 `events::JitterEventDetector`（注入 `Instant`/wall，单测）：
+  1. **高水位**：`buffered ≥ 15` 开始 episode（记开始 UTC/Instant/peak，持续更新 peak）；`< 15` 结束 → 输出开始 UTC、峰值、持续 ms、期间 late/overflow 增量；通话结束时仍开则 flush。
+  2. **突增**：`late + overflow_dropped` 增量在 **1 s 滑窗内 ≥ 3 包**触发；持续累计与 peak；**1 s 无新增**收尾（或通话结束 flush）→ 输出开始 UTC、late/overflow 增量、峰值、持续 ms。
+
+```
+[2026-12-19T17:00:01.234Z] jitter-high: 峰值 18 包（单 speaker 最大；≥15），持续 340 ms；期间 late +0 / overflow +0；最近 RTT 3.0 ms（Live+42.3s）
+[2026-12-19T17:00:03.100Z] jitter-burst: 1.0 s 内 late +4 / overflow +2（≥3），峰值 12 包（单 speaker 最大），持续 480 ms；最近 RTT 3.0 ms（Live+44.2s）
+```
+
+  检测延迟 ≤50 ms，时长分辨率约 50 ms；事件只在 supervisor 线程打印（不在 ticker/回调）。`CallStats.jitter_high_events / jitter_burst_events` 为已打印事件数。
+
+### 阶段一测试
+
+- 单测：ring 水位 invariant；`events::tests::*`（高水位/突增/窗口/安静收尾/同时/格式化）；`wallclock::tests::*`；`session::tests::rtt_tracker_measures_round_trip_and_ignores_keepalive_token_zero`、`pong_token_parses_only_nine_byte_pong_bodies`；`call::tests::latency_estimate_*`、`stream_error_event_line_has_utc_kind_counts_and_rtt`。
+- ignored（真实服务端 + FakeAudio，无需声卡）：新增 `rtt_probe_and_latency_estimate_over_real_server`（≥2 个 RTT 样本、无远端音频时 latency=None、B 发音频后 estimate 六项 + FakeAudio 0 项）；`stream_errors_fail_the_call_with_reason_but_xrun_is_benign` 增加 Xrun/DeviceChanged/other 分类计数与 wall 时间断言。
+- 命令：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline`，以及 ignored 的 `call`/`transport`/`codec_loopback`（`YCALL_SERVER_BIN`）。
+
+**阶段一真实设备 smoke（2026-12-19，本机回环、服务端与两端同机）**：两个 `call`（真实麦克风/耳机，`--no-vad`，11 s / 9 s）——`延迟估算` 稳定在 **185.1 ms** = 20.0(采集帧) + 10.2(采集回调) + 6.7(采集重采样) + 0.2(网络 RTT/2) + 80(抖动目标) + 58.0(播放水位) + 10.0(输出回调) + 0.0(输出重采样)，RTT 0.3–1.6 ms；**新水位统计 min 1.90 / max 3.90（当前 2.90）**，underrun 0；启动 1 次输入 Xrun 打印了带 UTC + 最近 RTT 的事件行；缓冲最大 6 包（未达 15，不触发高水位事件）。注意：此处服务端与两端同机 → network 项≈0，仅验证格式与数值 sanity；EasyTier 网络下的基线/对比在阶段二报告里。

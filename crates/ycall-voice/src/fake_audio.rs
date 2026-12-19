@@ -9,6 +9,7 @@
 
 use crate::call::{CallAudio, CallAudioStats, CallStreamError, CallTicker};
 use crate::codec::FRAME_SAMPLES;
+use crate::wallclock::now_unix_ms;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,9 @@ struct FakeAudioInner {
     capture: Mutex<VecDeque<[i16; FRAME_SAMPLES]>>,
     playback: Mutex<Vec<[i16; FRAME_SAMPLES]>>,
     stream_errors: Mutex<Vec<CallStreamError>>,
+    stream_errors_xrun: AtomicU64,
+    stream_errors_device_changed: AtomicU64,
+    stream_errors_other: AtomicU64,
     output_stalled: AtomicBool,
     input_callbacks: AtomicU64,
     tick_count: AtomicU64,
@@ -44,6 +48,9 @@ impl FakeAudio {
                 capture: Mutex::new(VecDeque::new()),
                 playback: Mutex::new(Vec::new()),
                 stream_errors: Mutex::new(Vec::new()),
+                stream_errors_xrun: AtomicU64::new(0),
+                stream_errors_device_changed: AtomicU64::new(0),
+                stream_errors_other: AtomicU64::new(0),
                 output_stalled: AtomicBool::new(false),
                 input_callbacks: AtomicU64::new(0),
                 tick_count: AtomicU64::new(0),
@@ -99,6 +106,7 @@ impl FakeAudio {
         kind: &'static str,
         message: Option<&str>,
     ) {
+        let wall_unix_ms = now_unix_ms();
         self.inner
             .stream_errors
             .lock()
@@ -107,7 +115,15 @@ impl FakeAudio {
                 stream,
                 kind,
                 message: message.map(str::to_owned),
+                elapsed_ms: 0,
+                wall_unix_ms,
             });
+        let counter = match kind {
+            "Xrun" => &self.inner.stream_errors_xrun,
+            "DeviceChanged" => &self.inner.stream_errors_device_changed,
+            _ => &self.inner.stream_errors_other,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Simulate a stalled output device: the fake ticker stops producing
@@ -178,6 +194,12 @@ impl CallAudio for FakeAudio {
             .unwrap_or(0);
         CallAudioStats {
             stream_errors,
+            stream_errors_xrun: self.inner.stream_errors_xrun.load(Ordering::Relaxed),
+            stream_errors_device_changed: self
+                .inner
+                .stream_errors_device_changed
+                .load(Ordering::Relaxed),
+            stream_errors_other: self.inner.stream_errors_other.load(Ordering::Relaxed),
             input_callbacks: self.inner.input_callbacks.load(Ordering::Relaxed),
             output_callbacks: self.inner.tick_count.load(Ordering::Relaxed),
             ..CallAudioStats::default()

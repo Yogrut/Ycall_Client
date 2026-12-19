@@ -132,6 +132,17 @@ impl Mixer {
             .sum()
     }
 
+    /// Largest buffered-packet count of any single live speaker. The jitter
+    /// high-water event uses this per-speaker value (falling back to the sum
+    /// only if a backend has no per-speaker data).
+    pub fn max_speaker_buffered_packets(&self) -> usize {
+        self.speakers
+            .values()
+            .map(|speaker| speaker.jitter.buffered_packets())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Highest current adaptive playout target across live speakers, in ms
     /// (`None` when there is no speaker).
     pub fn max_target_delay_ms(&self) -> Option<u32> {

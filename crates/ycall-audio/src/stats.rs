@@ -63,6 +63,12 @@ pub struct AudioStats {
     pub underruns: u64,
     /// Count of errors reported by the cpal stream error callbacks.
     pub stream_errors: u64,
+    /// Per-kind breakdown of `stream_errors`: cpal `Xrun`.
+    pub stream_errors_xrun: u64,
+    /// Per-kind breakdown of `stream_errors`: cpal `DeviceChanged`.
+    pub stream_errors_device_changed: u64,
+    /// Per-kind breakdown of `stream_errors`: everything else.
+    pub stream_errors_other: u64,
     /// Playback ring occupancy, in 20 ms frames.
     pub ring_level_frames: f32,
     pub ring_level_min_frames: f32,

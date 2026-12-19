@@ -1,11 +1,13 @@
 //! VoiceSession: Noise NK handshake over UDP and encrypted v2 AUDIO frames.
 use crate::wire::{
-    AUDIO, AUTH, HEADER, READY, Replay, decode_downlink, encode_audio, header, keepalive_payload,
-    parse_header,
+    AUDIO, AUTH, HEADER, PONG, READY, Replay, decode_downlink, encode_audio, header,
+    keepalive_payload, parse_header,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use snow::{Builder, StatelessTransportState};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -19,6 +21,111 @@ const RETRY: Duration = Duration::from_millis(500);
 const KEEPALIVE: Duration = Duration::from_secs(10);
 const MAX_DATAGRAM_DEFAULT: usize = 1200;
 const MAX_OPUS_DEFAULT: usize = 960;
+const RTT_PENDING_MAX: usize = 8;
+const RTT_PENDING_TTL: Duration = Duration::from_secs(5);
+
+/// Round-trip samples measured with encrypted PING/PONG probes. `last_ms`,
+/// `min_ms` and `mean_ms` are milliseconds; `samples` counts completed probes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RttStats {
+    pub last_ms: f64,
+    pub min_ms: f64,
+    pub mean_ms: f64,
+    pub samples: u64,
+}
+
+/// Probe bookkeeping for the RTT estimate. PING bodies carry an 8-byte token
+/// which the server echoes unchanged in the PONG; keepalive PINGs keep their
+/// all-zero token and are never matched here.
+#[derive(Debug)]
+pub(crate) struct RttTracker {
+    next_token: AtomicU64,
+    pending: Mutex<VecDeque<(u64, std::time::Instant)>>,
+    last_us: AtomicU64,
+    min_us: AtomicU64,
+    sum_us: AtomicU64,
+    samples: AtomicU64,
+}
+
+impl RttTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            // Token 0 is reserved for the existing keepalive PING/PONG.
+            next_token: AtomicU64::new(1),
+            pending: Mutex::new(VecDeque::new()),
+            last_us: AtomicU64::new(0),
+            min_us: AtomicU64::new(u64::MAX),
+            sum_us: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+        }
+    }
+
+    /// Start a probe and remember its send instant.
+    fn begin_probe(&self) -> u64 {
+        self.begin_probe_at(std::time::Instant::now())
+    }
+
+    fn begin_probe_at(&self, now: std::time::Instant) -> u64 {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut pending) = self.pending.lock() {
+            while pending
+                .front()
+                .is_some_and(|(_, sent)| now.saturating_duration_since(*sent) > RTT_PENDING_TTL)
+            {
+                pending.pop_front();
+            }
+            while pending.len() >= RTT_PENDING_MAX {
+                pending.pop_front();
+            }
+            pending.push_back((token, now));
+        }
+        token
+    }
+
+    /// Match a PONG token and record its round trip. Token 0 (the keepalive
+    /// PONG) and unknown/stale tokens are ignored.
+    fn on_pong(&self, token: u64) -> Option<f64> {
+        self.on_pong_at(token, std::time::Instant::now())
+    }
+
+    fn on_pong_at(&self, token: u64, now: std::time::Instant) -> Option<f64> {
+        if token == 0 {
+            return None;
+        }
+        let sent = {
+            let mut pending = self.pending.lock().ok()?;
+            let position = pending
+                .iter()
+                .position(|(candidate, _)| *candidate == token)?;
+            pending.remove(position).map(|(_, sent)| sent)?
+        };
+        let micros = now
+            .saturating_duration_since(sent)
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        self.last_us.store(micros, Ordering::Relaxed);
+        self.min_us.fetch_min(micros, Ordering::Relaxed);
+        self.sum_us.fetch_add(micros, Ordering::Relaxed);
+        self.samples.fetch_add(1, Ordering::Relaxed);
+        Some(micros as f64 / 1000.0)
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<RttStats> {
+        let samples = self.samples.load(Ordering::Relaxed);
+        if samples == 0 {
+            return None;
+        }
+        let last_us = self.last_us.load(Ordering::Relaxed);
+        let min_us = self.min_us.load(Ordering::Relaxed);
+        let sum_us = self.sum_us.load(Ordering::Relaxed);
+        Some(RttStats {
+            last_ms: last_us as f64 / 1000.0,
+            min_ms: min_us as f64 / 1000.0,
+            mean_ms: (sum_us as f64 / samples as f64) / 1000.0,
+            samples,
+        })
+    }
+}
 
 /// One decoded downstream AUDIO frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +200,7 @@ pub struct VoiceSession {
     max_datagram: usize,
     keepalive: JoinHandle<()>,
     last_sent: Mutex<Option<Vec<u8>>>,
+    rtt: Arc<RttTracker>,
 }
 
 impl VoiceSession {
@@ -256,6 +364,7 @@ impl VoiceSession {
             max_datagram,
             keepalive,
             last_sent: Mutex::new(None),
+            rtt: Arc::new(RttTracker::new()),
         })
     }
 
@@ -279,6 +388,31 @@ impl VoiceSession {
         Ok(())
     }
 
+    /// Send one encrypted PING carrying a probe token. The server echoes the
+    /// 9-byte body with the type changed to PONG (the existing keepalive PING
+    /// uses an all-zero token and is left untouched).
+    pub(crate) async fn send_rtt_probe(&self) -> Result<(), String> {
+        let token = self.rtt.begin_probe();
+        let mut payload = keepalive_payload();
+        payload[1..].copy_from_slice(&token.to_be_bytes());
+        let packet = {
+            let mut cipher = self
+                .cipher
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cipher.seal(&payload, &self.id)?
+        };
+        self.socket
+            .send(&packet)
+            .await
+            .map_err(|error| format!("RTT 探测发送失败：{error}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn rtt_tracker(&self) -> Arc<RttTracker> {
+        self.rtt.clone()
+    }
+
     /// Return the next downstream AUDIO frame. PONG/READY/unknown types, bad
     /// codecs, oversize frames and unauthenticated packets are skipped.
     pub async fn recv(&self) -> Result<AudioFrame, String> {
@@ -299,6 +433,13 @@ impl VoiceSession {
             let Ok(plain) = opened else {
                 continue;
             };
+            if let Some(token) = pong_token(&plain) {
+                // Keepalive PONGs carry token 0 and only update nothing; probe
+                // PONGs feed the RTT estimate. In both cases PONG is consumed
+                // here, exactly as the old decode_downlink skip did.
+                self.rtt.on_pong(token);
+                continue;
+            }
             if let Some(frame) = decode_downlink(&plain, self.max_opus) {
                 return Ok(frame);
             }
@@ -331,6 +472,15 @@ fn validate_audio_payload(bytes: &[u8], max_opus: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// A PONG body is 9 bytes `[PONG, token u64 BE]`; the keepalive PONG has an
+/// all-zero token. Anything else is not a PONG and returns None.
+fn pong_token(plain: &[u8]) -> Option<u64> {
+    if plain.len() != 9 || plain[0] != PONG {
+        return None;
+    }
+    Some(u64::from_be_bytes(plain[1..9].try_into().ok()?))
+}
+
 impl Drop for VoiceSession {
     fn drop(&mut self) {
         self.keepalive.abort();
@@ -355,6 +505,7 @@ async fn keepalive_loop(socket: Arc<UdpSocket>, cipher: Arc<Mutex<Cipher>>, id: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::PING;
     use ycall_core::KeyProtection;
 
     struct PlainProtection;
@@ -563,5 +714,57 @@ mod tests {
                 .open(&seal_with_nonce(&mut sender, 1, &id, b"audio"), &id)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn rtt_tracker_measures_round_trip_and_ignores_keepalive_token_zero() {
+        let tracker = RttTracker::new();
+        let t0 = std::time::Instant::now();
+        // The keepalive PING carries an all-zero token; its echoed PONG must
+        // never produce a sample (existing handling stays exactly as before).
+        assert_eq!(tracker.on_pong_at(0, t0 + Duration::from_millis(1)), None);
+        assert_eq!(tracker.snapshot(), None);
+
+        let first = tracker.begin_probe_at(t0);
+        assert_ne!(first, 0);
+        let rtt = tracker
+            .on_pong_at(first, t0 + Duration::from_millis(12))
+            .expect("matching PONG records a sample");
+        assert!((rtt - 12.0).abs() < 1e-6, "got {rtt}");
+        let stats = tracker.snapshot().expect("one sample");
+        assert_eq!(stats.samples, 1);
+        assert!((stats.last_ms - 12.0).abs() < 1e-6);
+        assert!((stats.min_ms - 12.0).abs() < 1e-6);
+        assert!((stats.mean_ms - 12.0).abs() < 1e-6);
+
+        let second = tracker.begin_probe_at(t0 + Duration::from_millis(50));
+        tracker.on_pong_at(second, t0 + Duration::from_millis(70));
+        let stats = tracker.snapshot().expect("two samples");
+        assert_eq!(stats.samples, 2);
+        assert!((stats.last_ms - 20.0).abs() < 1e-6);
+        assert!((stats.min_ms - 12.0).abs() < 1e-6);
+        assert!((stats.mean_ms - 16.0).abs() < 1e-6);
+
+        // Unknown / duplicate / token-zero PONGs never change the statistics.
+        assert_eq!(tracker.on_pong_at(999_999, t0), None);
+        assert_eq!(tracker.on_pong_at(second, t0), None);
+        assert_eq!(tracker.on_pong_at(0, t0), None);
+        assert_eq!(tracker.snapshot().unwrap().samples, 2);
+    }
+
+    #[test]
+    fn pong_token_parses_only_nine_byte_pong_bodies() {
+        let keepalive = [PONG, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(pong_token(&keepalive), Some(0));
+        let mut probe = [0u8; 9];
+        probe[0] = PONG;
+        probe[1..].copy_from_slice(&42u64.to_be_bytes());
+        assert_eq!(pong_token(&probe), Some(42));
+        assert_eq!(pong_token(&probe[..8]), None);
+        let mut ping = probe;
+        ping[0] = PING;
+        assert_eq!(pong_token(&ping), None);
+        assert_eq!(pong_token(&[PONG, 1, 2, 3]), None);
+        assert_eq!(pong_token(&[]), None);
     }
 }

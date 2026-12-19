@@ -16,13 +16,16 @@ use crossbeam_queue::ArrayQueue;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Shared {
     capture: CaptureQueue,
     playback: PlaybackRing,
     raw_tap: Option<RawTap>,
     stream_errors: AtomicU64,
+    stream_errors_xrun: AtomicU64,
+    stream_errors_device_changed: AtomicU64,
+    stream_errors_other: AtomicU64,
     stream_error_log: StreamErrorLog,
     in_timing: CallbackTiming,
     out_timing: CallbackTiming,
@@ -30,6 +33,9 @@ struct Shared {
     /// that then run short of samples are draining silence, not underruns.
     playback_draining: AtomicBool,
     started: Instant,
+    /// Wall-clock anchor matching `started`; lets events be printed with an
+    /// absolute UTC timestamp without touching the callback path again.
+    started_wall_ms: u64,
     in_cb_last: AtomicU32,
     in_cb_min: AtomicU32,
     in_cb_max: AtomicU32,
@@ -53,6 +59,11 @@ impl Shared {
         let capture = CaptureQueue::new(config.capture_queue_frames);
         let playback = PlaybackRing::new(config.playback_ring_frames);
         playback.prefill_silence(config.target_level_frames);
+        let started = Instant::now();
+        let started_wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
         let raw_tap = config.raw_capture_tap.then(|| RawTap {
             queue: ArrayQueue::new(RAW_TAP_CAPACITY),
             dropped: AtomicU64::new(0),
@@ -62,11 +73,15 @@ impl Shared {
             playback,
             raw_tap,
             stream_errors: AtomicU64::new(0),
+            stream_errors_xrun: AtomicU64::new(0),
+            stream_errors_device_changed: AtomicU64::new(0),
+            stream_errors_other: AtomicU64::new(0),
             stream_error_log: StreamErrorLog::new(),
             in_timing: CallbackTiming::new(),
             out_timing: CallbackTiming::new(),
             playback_draining: AtomicBool::new(false),
-            started: Instant::now(),
+            started,
+            started_wall_ms,
             in_cb_last: AtomicU32::new(0),
             in_cb_min: AtomicU32::new(u32::MAX),
             in_cb_max: AtomicU32::new(0),
@@ -186,6 +201,18 @@ fn stream_error_kind_name(code: u8) -> &'static str {
     }
 }
 
+/// Count one cpal stream error in the total and its kind bucket. Atomics only
+/// (called from the error callbacks); `Xrun` = 12 and `DeviceChanged` = 2.
+fn note_stream_error(shared: &Shared, code: u8) {
+    shared.stream_errors.fetch_add(1, Ordering::Relaxed);
+    let counter = match code {
+        12 => &shared.stream_errors_xrun,
+        2 => &shared.stream_errors_device_changed,
+        _ => &shared.stream_errors_other,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
 /// One stream error recorded in the callback, decoded outside it.
 #[derive(Clone, Debug)]
 pub struct StreamErrorEvent {
@@ -195,6 +222,9 @@ pub struct StreamErrorEvent {
     pub stream: &'static str,
     /// Milliseconds since the audio streams were created.
     pub elapsed_ms: u32,
+    /// Wall-clock time of the error (UTC ms since the Unix epoch), derived
+    /// from the stream-start wall anchor plus `elapsed_ms`.
+    pub wall_unix_ms: u64,
     /// cpal's description text (`cpal::Error::message()`), if any.
     pub message: Option<String>,
 }
@@ -450,9 +480,10 @@ where
                 // kind, stream direction, elapsed time and cpal's description
                 // text are copied into a preallocated fixed slot; formatting
                 // and printing happen outside the callback.
-                error_shared.stream_errors.fetch_add(1, Ordering::Relaxed);
+                let code = stream_error_kind_code(error.kind());
+                note_stream_error(&error_shared, code);
                 error_shared.stream_error_log.record(
-                    stream_error_kind_code(error.kind()),
+                    code,
                     STREAM_INPUT,
                     error_shared.started.elapsed().as_millis() as u32,
                     error.message(),
@@ -517,6 +548,9 @@ where
                 {
                     shared.playback.note_underrun();
                 }
+                // Record the post-drain level so level_min_frames reflects the
+                // low water the listener actually sees between producer writes.
+                shared.playback.record_level();
                 let elapsed_ns = callback_start.elapsed().as_nanos() as u64;
                 let half_buffer_ns =
                     u64::from(callback_frames) * 1_000_000_000 / (2 * u64::from(sample_rate));
@@ -524,9 +558,10 @@ where
             },
             move |error: cpal::Error| {
                 // cpal error callback: atomics only, no allocation (see input).
-                error_shared.stream_errors.fetch_add(1, Ordering::Relaxed);
+                let code = stream_error_kind_code(error.kind());
+                note_stream_error(&error_shared, code);
                 error_shared.stream_error_log.record(
-                    stream_error_kind_code(error.kind()),
+                    code,
                     STREAM_OUTPUT,
                     error_shared.started.elapsed().as_millis() as u32,
                     error.message(),
@@ -965,6 +1000,10 @@ impl AudioIo {
                 kind: stream_error_kind_name(kind),
                 stream,
                 elapsed_ms,
+                wall_unix_ms: self
+                    .shared
+                    .started_wall_ms
+                    .saturating_add(u64::from(elapsed_ms)),
                 message,
             });
         }
@@ -985,6 +1024,12 @@ impl AudioIo {
             capture_dropped_frames: capture.dropped_frames,
             underruns: ring.underruns,
             stream_errors: self.shared.stream_errors.load(Ordering::Relaxed),
+            stream_errors_xrun: self.shared.stream_errors_xrun.load(Ordering::Relaxed),
+            stream_errors_device_changed: self
+                .shared
+                .stream_errors_device_changed
+                .load(Ordering::Relaxed),
+            stream_errors_other: self.shared.stream_errors_other.load(Ordering::Relaxed),
             ring_level_frames: ring.level_frames,
             ring_level_min_frames: ring.level_min_frames,
             ring_level_max_frames: ring.level_max_frames,

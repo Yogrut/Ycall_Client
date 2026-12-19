@@ -173,7 +173,8 @@ impl PlaybackRing {
     }
 
     /// Record the current level into the min/max statistics. Called by the
-    /// ticker after each write, and at prefill.
+    /// ticker after each write, at prefill, and by the output callback after
+    /// it has drained its buffer.
     pub fn record_level(&self) {
         let level = self.queue.len() as u64;
         self.level_samples.store(level, Ordering::Relaxed);
@@ -188,18 +189,21 @@ impl PlaybackRing {
 
     pub fn stats(&self) -> PlaybackRingStats {
         let min = self.level_min_samples.load(Ordering::Relaxed);
+        let max = self.level_max_samples.load(Ordering::Relaxed);
+        // The output callback drains samples between producer writes, so a
+        // recorded min can lag the live level. Fold the live level into the
+        // returned range so every snapshot satisfies
+        // level_min_frames <= level_frames <= level_max_frames.
+        let live = self.queue.len() as u64;
+        let min = if min == u64::MAX { live } else { min.min(live) };
+        let max = max.max(live);
         PlaybackRingStats {
             written_frames: self.written_frames.load(Ordering::Relaxed),
             overflow_frames: self.overflow_frames.load(Ordering::Relaxed),
             underruns: self.underruns.load(Ordering::Relaxed),
-            level_frames: self.level_frames(),
-            level_min_frames: if min == u64::MAX {
-                0.0
-            } else {
-                min as f32 / FRAME_SAMPLES as f32
-            },
-            level_max_frames: self.level_max_samples.load(Ordering::Relaxed) as f32
-                / FRAME_SAMPLES as f32,
+            level_frames: live as f32 / FRAME_SAMPLES as f32,
+            level_min_frames: min as f32 / FRAME_SAMPLES as f32,
+            level_max_frames: max as f32 / FRAME_SAMPLES as f32,
         }
     }
 }
@@ -352,5 +356,56 @@ mod tests {
         assert_eq!(ticker_pull_budget(4 * 960, 3), 0);
         // After the device drains one frame the next wake refills exactly one.
         assert_eq!(ticker_pull_budget(3 * 960 - 960, 3), 1);
+    }
+
+    #[test]
+    fn playback_ring_level_min_max_always_contain_the_current_level() {
+        let ring = PlaybackRing::new(6);
+        ring.prefill_silence(3);
+        // No recorded sample yet: an empty ring reports all zeros, never NaN.
+        let empty = PlaybackRing::new(6).stats();
+        assert_eq!(
+            (
+                empty.level_frames,
+                empty.level_min_frames,
+                empty.level_max_frames
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        let mut frame = [0i16; FRAME_SAMPLES];
+        frame[0] = 7;
+        for _ in 0..2 {
+            assert!(ring.write_frame(&frame));
+        }
+        // Drain part of a frame at a time: the callback-side low water is
+        // never recorded by the producer, so stats() must fold in the live
+        // level. Before the fix this reported level=2.5 while min=2.9.
+        let mut chunk = [0i16; 480];
+        for _ in 0..5 {
+            ring.read_into(&mut chunk);
+            let stats = ring.stats();
+            assert!(
+                stats.level_min_frames <= stats.level_frames
+                    && stats.level_frames <= stats.level_max_frames,
+                "invariant broken: min {} <= level {} <= max {}",
+                stats.level_min_frames,
+                stats.level_frames,
+                stats.level_max_frames
+            );
+        }
+        let after_drain = ring.stats();
+        assert!(
+            after_drain.level_min_frames < 2.9,
+            "min must follow the drained level, got {}",
+            after_drain.level_min_frames
+        );
+        assert!(after_drain.level_frames < 2.9);
+        // Drain to empty: the live zero is reflected in both current and min.
+        let mut rest = vec![0i16; ring.len_samples()];
+        assert_eq!(ring.read_into(&mut rest), rest.len());
+        let empty_now = ring.stats();
+        assert_eq!(empty_now.level_frames, 0.0);
+        assert_eq!(empty_now.level_min_frames, 0.0);
+        assert!(empty_now.level_max_frames >= 5.0);
     }
 }

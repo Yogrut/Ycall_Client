@@ -21,8 +21,8 @@ use ycall_core::{
     bookmark_options, platform,
 };
 use ycall_voice::{
-    AudioFrame, CallConfig, CallPhase, FRAME_SAMPLES, FakeAudio, JitterBuffer, JitterPacket,
-    VoiceCall, VoiceDecoder, VoiceEncoder, VoiceSession,
+    AudioFrame, CallAudio, CallConfig, CallPhase, FRAME_SAMPLES, FakeAudio, JitterBuffer,
+    JitterPacket, VoiceCall, VoiceDecoder, VoiceEncoder, VoiceSession,
 };
 
 struct PlainProtection;
@@ -883,6 +883,29 @@ async fn stream_errors_fail_the_call_with_reason_but_xrun_is_benign() {
     fake.simulate_stream_error("输入", "Xrun", None);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(call.phase(), CallPhase::Live, "Xrun must not fail the call");
+    let stats = call.stats();
+    assert_eq!(stats.stream_errors, 1);
+    assert_eq!(stats.stream_errors_xrun, 1);
+    assert_eq!(stats.stream_errors_device_changed, 0);
+    assert_eq!(stats.stream_errors_other, 0);
+    let events = fake.stream_error_events();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0].wall_unix_ms > 1_700_000_000_000,
+        "simulated error must carry a wall-clock UTC timestamp"
+    );
+    assert_eq!(events[0].kind, "Xrun");
+
+    // DeviceChanged is also benign and counted separately.
+    fake.simulate_stream_error("输出", "DeviceChanged", None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(call.phase(), CallPhase::Live);
+    let stats = call.stats();
+    assert_eq!(stats.stream_errors, 2);
+    assert_eq!(stats.stream_errors_xrun, 1);
+    assert_eq!(stats.stream_errors_device_changed, 1);
+    assert_eq!(stats.stream_errors_other, 0);
+    assert_eq!(fake.stream_error_events().len(), 2);
 
     // A fatal stream error (device removed) fails the call with the reason.
     fake.simulate_stream_error("输出", "DeviceNotAvailable", Some("headset removed"));
@@ -908,6 +931,14 @@ async fn stream_errors_fail_the_call_with_reason_but_xrun_is_benign() {
         error.contains("headset removed"),
         "reason should carry cpal's description: {error}"
     );
+    let stats = call.stats();
+    assert_eq!(
+        stats.stream_errors, 3,
+        "counters must be current on failure"
+    );
+    assert_eq!(stats.stream_errors_xrun, 1);
+    assert_eq!(stats.stream_errors_device_changed, 1);
+    assert_eq!(stats.stream_errors_other, 1);
     // The ticker must have stopped with the failed call.
     let ticks = fake.tick_count();
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1154,5 +1185,87 @@ async fn dump_sent_and_mix_wavs_over_real_server() {
     assert!(nonzero > 0, "mix dump should contain B's decoded audio");
 
     let _ = std::fs::remove_dir_all(&dir);
+    session_b.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn rtt_probe_and_latency_estimate_over_real_server() {
+    let p = prepare_two_clients().await;
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let call = VoiceCall::start(
+        p.conn_a.clone(),
+        p.identity_a,
+        CallConfig::default(),
+        move || Ok::<FakeAudio, String>(fake_for_call.clone()),
+    )
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+    let session_b = attach_raw_peer_b(&p.conn_b, &p.identity_b, &p.server_id).await;
+
+    // The supervisor sends one encrypted PING per second; the server echoes
+    // the probe token in a PONG and recv() feeds the RTT tracker.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut rtt = None;
+    while Instant::now() < deadline {
+        if let Some(stats) = call.stats().rtt
+            && stats.samples >= 2
+        {
+            rtt = Some(stats);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rtt = rtt.unwrap_or_else(|| panic!("expected >=2 RTT samples; stats={:?}", call.stats()));
+    assert!(rtt.samples >= 2);
+    assert!(
+        rtt.last_ms.is_finite() && rtt.last_ms >= 0.0 && rtt.last_ms < 1000.0,
+        "loopback RTT should be small: {rtt:?}"
+    );
+    assert!(rtt.min_ms <= rtt.last_ms + 1e-6, "{rtt:?}");
+    assert!(rtt.min_ms <= rtt.mean_ms + 1e-6, "{rtt:?}");
+    // Before any downstream audio there is no jitter target -> no estimate.
+    assert!(call.stats().latency.is_none());
+
+    // Send B's audio to A so a speaker + jitter target exist, then the
+    // per-second estimate becomes Some and includes the six required terms.
+    let mut encoder_b = VoiceEncoder::new().unwrap();
+    for seq in 0..=12u16 {
+        let packet = encoder_b.encode(&tone_frame(u64::from(seq))).unwrap();
+        session_b
+            .send_audio(seq, u32::from(seq) * 960, &packet)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut estimate = None;
+    while Instant::now() < deadline {
+        if let Some(latency) = call.stats().latency {
+            estimate = Some(latency);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let estimate = estimate.expect("latency estimate after remote audio + RTT");
+    assert_eq!(estimate.capture_frame_ms, 20.0);
+    assert!(
+        (40..=200).contains(&estimate.jitter_target_ms),
+        "jitter target out of range: {estimate:?}"
+    );
+    assert!(
+        estimate.network_one_way_ms > 0.0 && estimate.network_one_way_ms < 500.0,
+        "local RTT/2 should be small on loopback: {estimate:?}"
+    );
+    assert!(estimate.total_ms >= estimate.jitter_target_ms as f32 + 20.0);
+    // FakeAudio has no callback/ring concept: those terms are zero.
+    assert_eq!(estimate.capture_callback_ms, 0.0);
+    assert_eq!(estimate.output_callback_ms, 0.0);
+    assert_eq!(estimate.playback_ring_ms, 0.0);
+    assert_eq!(estimate.capture_resample_ms, 0.0);
+    assert_eq!(estimate.output_resample_ms, 0.0);
+
+    call.stop();
     session_b.close();
 }

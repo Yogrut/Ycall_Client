@@ -25,8 +25,13 @@
 
 use crate::codec::{FRAME_SAMPLES, VoiceEncoder};
 use crate::dump::{DumpCounters, DumpHandle};
+use crate::events::{
+    JitterEvent, JitterEventConfig, JitterEventDetector, JitterEventKind, JitterSample,
+    format_jitter_event,
+};
 use crate::mixer::{Mixer, MixerConfig, MixerStats, MixerTotals};
-use crate::session::{AudioFrame, VoiceSession};
+use crate::session::{AudioFrame, RttStats, RttTracker, VoiceSession};
+use crate::wallclock::{format_unix_ms_utc, now_unix_ms};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -45,6 +50,8 @@ pub const SLOT_QUEUE_FRAMES: usize = 8;
 const CONNECTION_POLL: Duration = Duration::from_millis(50);
 /// Capture polling wake-up granularity (the cadence is the capture queue).
 const CAPTURE_POLL: Duration = Duration::from_millis(1);
+/// How often the supervisor sends an encrypted PING carrying a probe token.
+const RTT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const SEND_MODE_VAD: u8 = 0;
 const SEND_MODE_PTT: u8 = 1;
 /// 1 s at 20 ms per frame.
@@ -488,6 +495,10 @@ pub struct CallStreamError {
     /// cpal `ErrorKind` name, e.g. `DeviceNotAvailable` / `BackendError` / `Xrun`.
     pub kind: &'static str,
     pub message: Option<String>,
+    /// Milliseconds since the audio streams were created (0 for simulated errors).
+    pub elapsed_ms: u32,
+    /// Wall-clock time of the error (UTC ms since the Unix epoch).
+    pub wall_unix_ms: u64,
 }
 
 /// `Xrun` (an underrun/overrun; 5a real runs show one benign startup input
@@ -511,9 +522,24 @@ pub struct CallAudioStats {
     pub captured_frames: u64,
     pub capture_dropped_frames: u64,
     pub stream_errors: u64,
+    /// cpal `ErrorKind` breakdown of `stream_errors`.
+    pub stream_errors_xrun: u64,
+    pub stream_errors_device_changed: u64,
+    pub stream_errors_other: u64,
+    /// Backend event-log slots dropped because the fixed log was full.
+    pub stream_error_events_dropped: u32,
     /// cpal data-callback counts (for the stream-stall watchdog).
     pub input_callbacks: u64,
     pub output_callbacks: u64,
+    /// Device-side latency inputs: last callback frame counts and native rates.
+    /// Zero on the in-memory FakeAudio.
+    pub input_callback_frames_last: u32,
+    pub output_callback_frames_last: u32,
+    pub input_sample_rate: u32,
+    pub output_sample_rate: u32,
+    /// Resampler delay in 48 kHz frames (0 when not resampling).
+    pub input_resampler_delay_frames: u32,
+    pub output_resampler_delay_frames: u32,
 }
 
 /// Handle to a running ticker; dropping it stops and joins the ticker thread.
@@ -567,8 +593,20 @@ impl CallAudio for ycall_audio::AudioIo {
             captured_frames: stats.captured_frames,
             capture_dropped_frames: stats.capture_dropped_frames,
             stream_errors: stats.stream_errors,
+            stream_errors_xrun: stats.stream_errors_xrun,
+            stream_errors_device_changed: stats.stream_errors_device_changed,
+            stream_errors_other: stats.stream_errors_other,
+            stream_error_events_dropped: ycall_audio::AudioIo::stream_error_events_dropped(self),
             input_callbacks: stats.input_callback_count,
             output_callbacks: stats.output_callback_count,
+            input_callback_frames_last: stats.input_callback_frames_last,
+            output_callback_frames_last: stats.output_callback_frames_last,
+            input_sample_rate: stats.input.as_ref().map_or(0, |info| info.sample_rate),
+            output_sample_rate: stats.output.as_ref().map_or(0, |info| info.sample_rate),
+            input_resampler_delay_frames: ycall_audio::AudioIo::input_resampler_delay_frames(self)
+                as u32,
+            output_resampler_delay_frames: ycall_audio::AudioIo::output_resampler_delay_frames(self)
+                as u32,
         }
     }
 
@@ -579,6 +617,8 @@ impl CallAudio for ycall_audio::AudioIo {
                 stream: event.stream,
                 kind: event.kind,
                 message: event.message,
+                elapsed_ms: event.elapsed_ms,
+                wall_unix_ms: event.wall_unix_ms,
             })
             .collect()
     }
@@ -597,17 +637,23 @@ struct CallSnapshot {
     jitter_target_delay_ms: Option<u32>,
     jitter_buffered_packets: usize,
     jitter_buffered_packets_max: usize,
+    jitter_buffered_packets_max_speaker: usize,
     deafened_output_frames: u64,
     mixer_totals: MixerTotals,
     mixer_stats: MixerStats,
     underruns: u64,
     capture_dropped_frames: u64,
-    stream_errors: u64,
     ring_level_frames: f32,
     ring_level_min_frames: f32,
     ring_level_max_frames: f32,
     input_callbacks: u64,
     output_callbacks: u64,
+    input_callback_frames_last: u32,
+    output_callback_frames_last: u32,
+    input_sample_rate: u32,
+    output_sample_rate: u32,
+    input_resampler_delay_frames: u32,
+    output_resampler_delay_frames: u32,
 }
 
 /// Owned by the ticker thread: the Mixer plus the receiving end of the bounded
@@ -665,17 +711,23 @@ impl PlaybackPump {
             jitter_target_delay_ms: self.mixer.max_target_delay_ms(),
             jitter_buffered_packets: self.mixer.jitter_buffered_packets(),
             jitter_buffered_packets_max: self.jitter_buffered_packets_max,
+            jitter_buffered_packets_max_speaker: self.mixer.max_speaker_buffered_packets(),
             deafened_output_frames: self.deafened_output_frames,
             mixer_totals: self.mixer.totals(),
             mixer_stats: self.mixer.stats().clone(),
             underruns: audio.underruns,
             capture_dropped_frames: audio.capture_dropped_frames,
-            stream_errors: audio.stream_errors,
             ring_level_frames: audio.ring_level_frames,
             ring_level_min_frames: audio.ring_level_min_frames,
             ring_level_max_frames: audio.ring_level_max_frames,
             input_callbacks: audio.input_callbacks,
             output_callbacks: audio.output_callbacks,
+            input_callback_frames_last: audio.input_callback_frames_last,
+            output_callback_frames_last: audio.output_callback_frames_last,
+            input_sample_rate: audio.input_sample_rate,
+            output_sample_rate: audio.output_sample_rate,
+            input_resampler_delay_frames: audio.input_resampler_delay_frames,
+            output_resampler_delay_frames: audio.output_resampler_delay_frames,
         }
     }
 }
@@ -724,6 +776,78 @@ impl Default for CallConfig {
     }
 }
 
+/// Receive-side, one-way latency estimate built from the six required terms
+/// plus the two measured resampler delays. All values are milliseconds.
+///
+/// `network_one_way_ms` is **local RTT / 2**, i.e. "本端到服务器 RTT/2"; the
+/// server echoes PING/PONG, so this is not a direct peer-to-peer one-way
+/// measurement and is biased when the server is co-located with either end
+/// (that end's RTT is ~0).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LatencyEstimate {
+    pub capture_frame_ms: f32,
+    pub capture_callback_ms: f32,
+    pub capture_resample_ms: f32,
+    pub network_one_way_ms: f32,
+    pub jitter_target_ms: u32,
+    pub playback_ring_ms: f32,
+    pub output_callback_ms: f32,
+    pub output_resample_ms: f32,
+    pub total_ms: f32,
+}
+
+fn callback_ms(frames: u32, sample_rate: u32) -> f32 {
+    if sample_rate == 0 {
+        0.0
+    } else {
+        frames as f32 * 1000.0 / sample_rate as f32
+    }
+}
+
+/// Pure latency arithmetic. Returns `None` until both a remote speaker
+/// (jitter target) and an RTT sample exist.
+#[allow(clippy::too_many_arguments)]
+fn estimate_latency(
+    rtt: Option<&RttStats>,
+    jitter_target_ms: Option<u32>,
+    ring_level_frames: f32,
+    input_callback_frames_last: u32,
+    input_sample_rate: u32,
+    input_resampler_delay_frames: u32,
+    output_callback_frames_last: u32,
+    output_sample_rate: u32,
+    output_resampler_delay_frames: u32,
+) -> Option<LatencyEstimate> {
+    let rtt = rtt?;
+    let jitter_target_ms = jitter_target_ms?;
+    let capture_frame_ms = 20.0_f32;
+    let capture_callback_ms = callback_ms(input_callback_frames_last, input_sample_rate);
+    let capture_resample_ms = input_resampler_delay_frames as f32 / 48.0;
+    let network_one_way_ms = rtt.last_ms as f32 / 2.0;
+    let playback_ring_ms = ring_level_frames.max(0.0) * 20.0;
+    let output_callback_ms = callback_ms(output_callback_frames_last, output_sample_rate);
+    let output_resample_ms = output_resampler_delay_frames as f32 / 48.0;
+    let total_ms = capture_frame_ms
+        + capture_callback_ms
+        + capture_resample_ms
+        + network_one_way_ms
+        + jitter_target_ms as f32
+        + playback_ring_ms
+        + output_callback_ms
+        + output_resample_ms;
+    Some(LatencyEstimate {
+        capture_frame_ms,
+        capture_callback_ms,
+        capture_resample_ms,
+        network_one_way_ms,
+        jitter_target_ms,
+        playback_ring_ms,
+        output_callback_ms,
+        output_resample_ms,
+        total_ms,
+    })
+}
+
 /// Snapshot returned by [`VoiceCall::stats`].
 #[derive(Clone, Debug, Default)]
 pub struct CallStats {
@@ -741,12 +865,19 @@ pub struct CallStats {
     pub jitter_target_delay_ms: Option<u32>,
     pub jitter_buffered_packets: usize,
     pub jitter_buffered_packets_max: usize,
+    /// Current maximum buffered packets over a single speaker (high-water
+    /// events use this per-speaker value).
+    pub jitter_buffered_packets_max_speaker: usize,
     pub deafened_output_frames: u64,
     pub mixer_totals: MixerTotals,
     pub mixer_stats: MixerStats,
     pub underruns: u64,
     pub capture_dropped_frames: u64,
+    /// Total stream errors, then the cpal `ErrorKind` breakdown.
     pub stream_errors: u64,
+    pub stream_errors_xrun: u64,
+    pub stream_errors_device_changed: u64,
+    pub stream_errors_other: u64,
     pub ring_level_frames: f32,
     pub ring_level_min_frames: f32,
     pub ring_level_max_frames: f32,
@@ -760,6 +891,14 @@ pub struct CallStats {
     pub max_input_rms_1s: u16,
     pub input_callbacks: u64,
     pub output_callbacks: u64,
+    /// Completed PING/PONG RTT samples (None until the first PONG).
+    pub rtt: Option<RttStats>,
+    /// Per-second receive-side latency estimate; None until a remote speaker
+    /// and an RTT sample exist.
+    pub latency: Option<LatencyEstimate>,
+    /// Counts of emitted jitter-buffer event lines.
+    pub jitter_high_events: u64,
+    pub jitter_burst_events: u64,
     pub ptt_mode: bool,
     pub ptt_pressed: bool,
     /// WAV frames written by `--dump-sent` (zero padding excluded).
@@ -798,6 +937,15 @@ struct CallShared {
     max_input_rms_1s: AtomicU32,
     dump_sent: Option<Arc<DumpCounters>>,
     dump_mix: Option<Arc<DumpCounters>>,
+    /// Counters refreshed from `CallAudioStats` by the supervisor monitor (and
+    /// therefore also current on the iteration that fails the call).
+    stream_errors: AtomicU64,
+    stream_errors_xrun: AtomicU64,
+    stream_errors_device_changed: AtomicU64,
+    stream_errors_other: AtomicU64,
+    jitter_high_events: AtomicU64,
+    jitter_burst_events: AtomicU64,
+    rtt: Mutex<Option<Arc<RttTracker>>>,
     snapshot: Mutex<CallSnapshot>,
 }
 
@@ -828,8 +976,28 @@ impl CallShared {
             max_input_rms_1s: AtomicU32::new(0),
             dump_sent,
             dump_mix,
+            stream_errors: AtomicU64::new(0),
+            stream_errors_xrun: AtomicU64::new(0),
+            stream_errors_device_changed: AtomicU64::new(0),
+            stream_errors_other: AtomicU64::new(0),
+            jitter_high_events: AtomicU64::new(0),
+            jitter_burst_events: AtomicU64::new(0),
+            rtt: Mutex::new(None),
             snapshot: Mutex::new(CallSnapshot::default()),
         }
+    }
+
+    fn set_rtt_tracker(&self, tracker: Arc<RttTracker>) {
+        if let Ok(mut slot) = self.rtt.lock() {
+            *slot = Some(tracker);
+        }
+    }
+
+    fn rtt_snapshot(&self) -> Option<RttStats> {
+        self.rtt
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|tracker| tracker.snapshot()))
     }
 
     fn stop_receiver(&self) -> watch::Receiver<bool> {
@@ -1000,6 +1168,18 @@ impl VoiceCall {
     pub fn stats(&self) -> CallStats {
         let snapshot = self.shared.snapshot();
         let shared = &self.shared;
+        let rtt = shared.rtt_snapshot();
+        let latency = estimate_latency(
+            rtt.as_ref(),
+            snapshot.jitter_target_delay_ms,
+            snapshot.ring_level_frames,
+            snapshot.input_callback_frames_last,
+            snapshot.input_sample_rate,
+            snapshot.input_resampler_delay_frames,
+            snapshot.output_callback_frames_last,
+            snapshot.output_sample_rate,
+            snapshot.output_resampler_delay_frames,
+        );
         CallStats {
             phase: shared.state.phase(),
             muted: shared.state.is_muted(),
@@ -1015,12 +1195,18 @@ impl VoiceCall {
             jitter_target_delay_ms: snapshot.jitter_target_delay_ms,
             jitter_buffered_packets: snapshot.jitter_buffered_packets,
             jitter_buffered_packets_max: snapshot.jitter_buffered_packets_max,
+            jitter_buffered_packets_max_speaker: snapshot.jitter_buffered_packets_max_speaker,
             deafened_output_frames: snapshot.deafened_output_frames,
             mixer_totals: snapshot.mixer_totals,
             mixer_stats: snapshot.mixer_stats,
             underruns: snapshot.underruns,
             capture_dropped_frames: snapshot.capture_dropped_frames,
-            stream_errors: snapshot.stream_errors,
+            stream_errors: shared.stream_errors.load(Ordering::Relaxed),
+            stream_errors_xrun: shared.stream_errors_xrun.load(Ordering::Relaxed),
+            stream_errors_device_changed: shared
+                .stream_errors_device_changed
+                .load(Ordering::Relaxed),
+            stream_errors_other: shared.stream_errors_other.load(Ordering::Relaxed),
             ring_level_frames: snapshot.ring_level_frames,
             ring_level_min_frames: snapshot.ring_level_min_frames,
             ring_level_max_frames: snapshot.ring_level_max_frames,
@@ -1031,6 +1217,10 @@ impl VoiceCall {
             max_input_rms_1s: shared.max_input_rms_1s.load(Ordering::Relaxed) as u16,
             input_callbacks: snapshot.input_callbacks,
             output_callbacks: snapshot.output_callbacks,
+            rtt,
+            latency,
+            jitter_high_events: shared.jitter_high_events.load(Ordering::Relaxed),
+            jitter_burst_events: shared.jitter_burst_events.load(Ordering::Relaxed),
             ptt_mode: shared.state.is_ptt_mode(),
             ptt_pressed: shared.state.is_ptt_pressed(),
             dump_sent_frames: shared
@@ -1150,6 +1340,47 @@ fn slots_from_snapshot(snapshot: &ycall_core::Snapshot) -> Vec<u8> {
         .collect()
 }
 
+fn format_stream_error_event(
+    error: &CallStreamError,
+    stats: &CallAudioStats,
+    rtt_last_ms: Option<f64>,
+    live_elapsed_ms: u64,
+) -> String {
+    let stamp = format_unix_ms_utc(error.wall_unix_ms);
+    let detail = match &error.message {
+        Some(message) if !message.is_empty() => format!("：{message}"),
+        _ => String::new(),
+    };
+    let rtt = match rtt_last_ms {
+        Some(ms) => format!("{ms:.1} ms"),
+        None => "—".to_string(),
+    };
+    format!(
+        "[{stamp}] stream_error: {}流 {}（elapsed {} ms）{} — 累计 Xrun={} / DeviceChanged={} / 其他={}；最近 RTT {rtt}（Live+{:.1}s）",
+        error.stream,
+        error.kind,
+        error.elapsed_ms,
+        detail,
+        stats.stream_errors_xrun,
+        stats.stream_errors_device_changed,
+        stats.stream_errors_other,
+        live_elapsed_ms as f64 / 1000.0,
+    )
+}
+
+fn emit_jitter_event(shared: &CallShared, event: &JitterEvent) {
+    match event.kind {
+        JitterEventKind::HighWater => {
+            shared.jitter_high_events.fetch_add(1, Ordering::Relaxed);
+        }
+        JitterEventKind::Burst => {
+            shared.jitter_burst_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let rtt_last_ms = shared.rtt_snapshot().map(|rtt| rtt.last_ms);
+    println!("{}", format_jitter_event(event, rtt_last_ms));
+}
+
 async fn supervise_async<A, F>(
     shared: Arc<CallShared>,
     connection: Arc<Connection>,
@@ -1220,6 +1451,7 @@ where
         }
     };
     let session = Arc::new(session);
+    shared.set_rtt_tracker(session.rtt_tracker());
 
     // ---- 3. Controls: open send & receive on the server. ------------------
     connection
@@ -1297,6 +1529,25 @@ where
                         recv_shared.fail(&format!("语音接收失败：{error}"));
                         break;
                     }
+                }
+            }
+        }
+    });
+
+    // ---- 6b. RTT probe task: one encrypted PING per second. ---------------
+    // The server echoes the 9-byte body (type changed to PONG); recv() feeds
+    // the token back into the tracker. Keepalive PING/PONG (token 0) is left
+    // completely untouched.
+    let probe_session = session.clone();
+    let mut probe_stop = shared.stop_receiver();
+    let probe_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(RTT_PROBE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = wait_for_stop(&mut probe_stop) => break,
+                _ = interval.tick() => {
+                    let _ = probe_session.send_rtt_probe().await;
                 }
             }
         }
@@ -1406,23 +1657,55 @@ where
     // The no-callback watchdog is disabled during the startup grace period.
     let live_since = Instant::now();
     let mut last_stream_error_count = 0usize;
-    let mut last_input_callbacks = audio.stats().input_callbacks;
-    let mut last_output_callbacks = audio.stats().output_callbacks;
+    let mut last_stream_error_dropped = 0u32;
+    let mut jitter_events = JitterEventDetector::new(JitterEventConfig::default());
+    let initial_audio_stats = audio.stats();
+    let mut last_input_callbacks = initial_audio_stats.input_callbacks;
+    let mut last_output_callbacks = initial_audio_stats.output_callbacks;
     let mut last_input_change = live_since;
     let mut last_output_change = live_since;
     let outcome: Result<(), String> = loop {
         tokio::select! {
             _ = wait_for_stop(&mut stop_rx) => break Ok(()),
             _ = tokio::time::sleep(CONNECTION_POLL) => {
+                let now = Instant::now();
+                let audio_stats = audio.stats();
+                // Keep the per-kind counters current even on the iteration
+                // that fails the call (CallStats reads these atomics).
+                shared
+                    .stream_errors
+                    .store(audio_stats.stream_errors, Ordering::Relaxed);
+                shared
+                    .stream_errors_xrun
+                    .store(audio_stats.stream_errors_xrun, Ordering::Relaxed);
+                shared
+                    .stream_errors_device_changed
+                    .store(audio_stats.stream_errors_device_changed, Ordering::Relaxed);
+                shared
+                    .stream_errors_other
+                    .store(audio_stats.stream_errors_other, Ordering::Relaxed);
+                let live_elapsed_ms = now.saturating_duration_since(live_since).as_millis() as u64;
+                let rtt_last_ms = shared.rtt_snapshot().map(|rtt| rtt.last_ms);
+
                 // --- stream errors from the cpal error callbacks -----------
                 // Xrun / DeviceChanged are benign (5a real runs always show one
                 // startup input Xrun); every other kind fails the call with the
-                // reported reason.
+                // reported reason. Every new event is printed once with its
+                // UTC occurrence time and the latest RTT sample first.
                 let stream_errors = audio.stream_error_events();
                 if stream_errors.len() > last_stream_error_count {
                     let mut fatal = None;
                     for error in &stream_errors[last_stream_error_count..] {
-                        if is_fatal_stream_error(error.kind) {
+                        println!(
+                            "{}",
+                            format_stream_error_event(
+                                error,
+                                &audio_stats,
+                                rtt_last_ms,
+                                live_elapsed_ms
+                            )
+                        );
+                        if is_fatal_stream_error(error.kind) && fatal.is_none() {
                             let detail = match &error.message {
                                 Some(message) if !message.is_empty() => format!("：{message}"),
                                 _ => String::new(),
@@ -1431,7 +1714,6 @@ where
                                 "音频流出错：{}流 {}{}",
                                 error.stream, error.kind, detail
                             ));
-                            break;
                         }
                     }
                     last_stream_error_count = stream_errors.len();
@@ -1439,9 +1721,32 @@ where
                         break Err(reason);
                     }
                 }
+                if audio_stats.stream_error_events_dropped > last_stream_error_dropped {
+                    let added =
+                        audio_stats.stream_error_events_dropped - last_stream_error_dropped;
+                    last_stream_error_dropped = audio_stats.stream_error_events_dropped;
+                    println!(
+                        "[{}] stream_error: 事件日志溢出 {} 条（按种类计数仍完整）",
+                        format_unix_ms_utc(now_unix_ms()),
+                        added
+                    );
+                }
+                // --- jitter-buffer events: high water & late/overflow burst --
+                // `buffered` is the per-speaker maximum (fall back to the sum
+                // only if a backend has no per-speaker data).
+                let snapshot = shared.snapshot();
+                let jitter_sample = JitterSample {
+                    now,
+                    wall_unix_ms: now_unix_ms(),
+                    live_elapsed_ms,
+                    buffered: snapshot.jitter_buffered_packets_max_speaker,
+                    late: snapshot.mixer_totals.late,
+                    overflow: snapshot.mixer_totals.overflow_dropped,
+                };
+                for event in jitter_events.observe(&jitter_sample) {
+                    emit_jitter_event(&shared, &event);
+                }
                 // --- no-callback watchdog (3 s startup grace by default) ---
-                let now = Instant::now();
-                let audio_stats = audio.stats();
                 if audio_stats.input_callbacks != last_input_callbacks {
                     last_input_callbacks = audio_stats.input_callbacks;
                     last_input_change = now;
@@ -1489,6 +1794,13 @@ where
         }
     };
 
+    // Flush jitter-buffer episodes that were still open when the call ended.
+    let flush_now = Instant::now();
+    let flush_live_ms = flush_now.saturating_duration_since(live_since).as_millis() as u64;
+    for event in jitter_events.finish(flush_now, now_unix_ms(), flush_live_ms) {
+        emit_jitter_event(&shared, &event);
+    }
+
     // ---- 9. Teardown. -----------------------------------------------------
     match &outcome {
         Ok(()) => {
@@ -1511,8 +1823,10 @@ where
     drop(audio);
     recv_task.abort();
     send_task.abort();
+    probe_task.abort();
     let _ = recv_task.await;
     let _ = send_task.await;
+    let _ = probe_task.await;
     // Finalize the diagnostic WAV dumps after both producers have stopped.
     // The sent dump is zero-padded up to the capture-clock end.
     if let Some(handle) = dump_sent_handle {
@@ -2044,5 +2358,96 @@ mod tests {
         ] {
             assert!(is_fatal_stream_error(kind), "{kind} should be fatal");
         }
+    }
+
+    #[test]
+    fn latency_estimate_sums_the_six_terms_plus_resampler_delays() {
+        let rtt = RttStats {
+            last_ms: 10.0,
+            min_ms: 8.0,
+            mean_ms: 9.0,
+            samples: 3,
+        };
+        let estimate =
+            estimate_latency(Some(&rtt), Some(60), 3.0, 480, 48_000, 320, 480, 48_000, 0)
+                .expect("jitter target + RTT yields an estimate");
+        assert_eq!(estimate.capture_frame_ms, 20.0);
+        assert!((estimate.capture_callback_ms - 10.0).abs() < 1e-4);
+        assert!((estimate.capture_resample_ms - 320.0 / 48.0).abs() < 1e-4);
+        assert!((estimate.network_one_way_ms - 5.0).abs() < 1e-5);
+        assert_eq!(estimate.jitter_target_ms, 60);
+        assert!((estimate.playback_ring_ms - 60.0).abs() < 1e-4);
+        assert!((estimate.output_callback_ms - 10.0).abs() < 1e-4);
+        assert_eq!(estimate.output_resample_ms, 0.0);
+        let expected = 20.0 + 10.0 + 320.0 / 48.0 + 5.0 + 60.0 + 60.0 + 10.0;
+        assert!((estimate.total_ms - expected).abs() < 1e-3);
+        // Half of the local RTT; the label in the call log says
+        // "本端到服务器 RTT/2".
+        assert!((estimate.network_one_way_ms - rtt.last_ms as f32 / 2.0).abs() < 1e-5);
+
+        // Missing remote audio (jitter target) or missing RTT -> no estimate.
+        assert!(estimate_latency(None, Some(60), 3.0, 480, 48_000, 0, 480, 48_000, 0).is_none());
+        assert!(estimate_latency(Some(&rtt), None, 3.0, 480, 48_000, 0, 480, 48_000, 0).is_none());
+    }
+
+    #[test]
+    fn latency_estimate_handles_fake_audio_zero_values_and_negative_ring_level() {
+        let rtt = RttStats {
+            last_ms: 0.4,
+            min_ms: 0.4,
+            mean_ms: 0.4,
+            samples: 1,
+        };
+        // FakeAudio: callback frames/rates are all zero, ring is 0.
+        let fake = estimate_latency(Some(&rtt), Some(60), 0.0, 0, 0, 0, 0, 0, 0).unwrap();
+        assert_eq!(fake.capture_callback_ms, 0.0);
+        assert_eq!(fake.output_callback_ms, 0.0);
+        assert_eq!(fake.capture_resample_ms, 0.0);
+        assert_eq!(fake.output_resample_ms, 0.0);
+        assert_eq!(fake.playback_ring_ms, 0.0);
+        assert!((fake.network_one_way_ms - 0.2).abs() < 1e-5);
+        assert!((fake.total_ms - (20.0 + 60.0 + 0.2)).abs() < 1e-3);
+        // A small negative ring reading must not subtract latency.
+        let clamped = estimate_latency(Some(&rtt), Some(60), -0.5, 0, 0, 0, 0, 0, 0).unwrap();
+        assert_eq!(clamped.playback_ring_ms, 0.0);
+        // Sanity: a ring level of 2.9 frames is 58 ms, the observed steady state.
+        let ring = estimate_latency(Some(&rtt), Some(60), 2.9, 0, 0, 0, 0, 0, 0).unwrap();
+        assert!((ring.playback_ring_ms - 58.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stream_error_event_line_has_utc_kind_counts_and_rtt() {
+        let error = CallStreamError {
+            stream: "输入",
+            kind: "Xrun",
+            message: None,
+            elapsed_ms: 2,
+            wall_unix_ms: 1_700_000_001_234,
+        };
+        let stats = CallAudioStats {
+            stream_errors: 1,
+            stream_errors_xrun: 1,
+            stream_errors_device_changed: 0,
+            stream_errors_other: 0,
+            ..CallAudioStats::default()
+        };
+        let line = format_stream_error_event(&error, &stats, Some(3.04), 42_300);
+        assert!(
+            line.starts_with(
+                "[2023-11-14T22:13:21.234Z] stream_error: 输入流 Xrun（elapsed 2 ms）"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("累计 Xrun=1 / DeviceChanged=0 / 其他=0"));
+        assert!(line.contains("最近 RTT 3.0 ms（Live+42.3s）"));
+        let no_rtt = format_stream_error_event(&error, &stats, None, 0);
+        assert!(no_rtt.contains("最近 RTT —"));
+        let with_message = CallStreamError {
+            message: Some("headset removed".to_owned()),
+            elapsed_ms: 7,
+            ..error
+        };
+        let line = format_stream_error_event(&with_message, &stats, None, 0);
+        assert!(line.contains("（elapsed 7 ms）：headset removed — 累计 Xrun=1"));
     }
 }
