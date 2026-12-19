@@ -1052,3 +1052,41 @@ impl AudioIo {
 
     pub fn close(self) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_error_kind_codes_lock_cpal_xrun_and_device_changed() {
+        // The per-kind counters and the fixed error-slot codes depend on these
+        // numbers. Lock them to the cpal enum variants: Xrun = 12,
+        // DeviceChanged = 2 (anything else lands in the "other" bucket).
+        assert_eq!(stream_error_kind_code(cpal::ErrorKind::Xrun), 12);
+        assert_eq!(stream_error_kind_code(cpal::ErrorKind::DeviceChanged), 2);
+        assert_eq!(stream_error_kind_name(12), "Xrun");
+        assert_eq!(stream_error_kind_name(2), "DeviceChanged");
+        assert_eq!(stream_error_kind_code(cpal::ErrorKind::BackendError), 13);
+        assert_eq!(stream_error_kind_name(13), "BackendError");
+    }
+
+    #[test]
+    fn note_stream_error_buckets_xrun_and_device_changed_by_code() {
+        use std::sync::atomic::Ordering;
+
+        let shared = Shared::new(&AudioConfig::default());
+        note_stream_error(&shared, 12);
+        note_stream_error(&shared, 2);
+        note_stream_error(
+            &shared,
+            stream_error_kind_code(cpal::ErrorKind::BackendError),
+        );
+        assert_eq!(shared.stream_errors.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.stream_errors_xrun.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            shared.stream_errors_device_changed.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(shared.stream_errors_other.load(Ordering::Relaxed), 1);
+    }
+}

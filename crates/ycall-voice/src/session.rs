@@ -434,9 +434,10 @@ impl VoiceSession {
                 continue;
             };
             if let Some(token) = pong_token(&plain) {
-                // Keepalive PONGs carry token 0 and only update nothing; probe
-                // PONGs feed the RTT estimate. In both cases PONG is consumed
-                // here, exactly as the old decode_downlink skip did.
+                // Keepalive PONGs carry token 0 and leave the RTT statistics
+                // untouched; probe PONGs feed the RTT estimate. In both cases
+                // PONG is consumed here, exactly as the old decode_downlink
+                // skip did.
                 self.rtt.on_pong(token);
                 continue;
             }
