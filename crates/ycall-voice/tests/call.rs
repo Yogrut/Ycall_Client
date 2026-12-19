@@ -772,6 +772,84 @@ async fn vad_pre_roll_hangover_and_new_speech_segment_over_real_server() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+async fn dump_arrivals_records_trace_before_a_dropping_recv_queue_over_real_server() {
+    let p = prepare_two_clients().await;
+    let dir = std::env::temp_dir().join(format!(
+        "ycall-arrivals-it-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trace.arrivals.csv");
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    // Capacity 1: a short burst from B must overflow the receive queue.
+    let config = CallConfig {
+        recv_queue_frames: 1,
+        dump_arrivals: Some(path.clone()),
+        ..CallConfig::default()
+    };
+    let call = VoiceCall::start(p.conn_a.clone(), p.identity_a, config, move || {
+        Ok::<FakeAudio, String>(fake_for_call.clone())
+    })
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20)).unwrap();
+    let session_b = attach_raw_peer_b(&p.conn_b, &p.identity_b, &p.server_id).await;
+
+    let mut encoder_b = VoiceEncoder::new().unwrap();
+    for seq in 0..25u16 {
+        let packet = encoder_b.encode(&tone_frame(u64::from(seq))).unwrap();
+        session_b
+            .send_audio(seq, u32::from(seq) * 960, &packet)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Let the receive task drain and the writer thread flush.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let stats = call.stats();
+    call.stop();
+    session_b.close();
+
+    assert!(
+        stats.recv_queue_dropped > 0,
+        "capacity 1 + 25 packets at 1 ms spacing must overflow the recv queue: {stats:?}"
+    );
+    assert_eq!(
+        stats.dump_arrivals_frames, stats.recv_frames,
+        "every received frame must have a trace row, even when the recv queue dropped it"
+    );
+    assert_eq!(stats.dump_arrivals_dropped, 0);
+    assert_eq!(stats.dump_arrivals_errors, 0);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let trace = ycall_voice::replay::parse_arrivals_csv(&text).expect("trace parses");
+    assert_eq!(trace.rows.len() as u64, stats.recv_frames);
+    assert!(trace.rows.len() >= 16, "rows: {}", trace.rows.len());
+    assert!(
+        trace
+            .rows
+            .windows(2)
+            .all(|pair| pair[0].arrival_us <= pair[1].arrival_us)
+    );
+    assert!(
+        trace.rows.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+        "arrival order should follow B's send order"
+    );
+    assert!(trace.rows.iter().all(|row| !row.payload.is_empty()));
+    // Payload bytes survive the CSV round-trip and decode with the real decoder.
+    let mut decoder = VoiceDecoder::new().unwrap();
+    let pcm = decoder
+        .decode(Some(&trace.rows[0].payload))
+        .expect("first trace payload must be a valid Opus packet");
+    assert_eq!(pcm.len(), FRAME_SAMPLES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
 async fn ptt_only_sends_while_pressed_with_release_hold_over_real_server() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();

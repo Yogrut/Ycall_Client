@@ -15,6 +15,12 @@
 //! encoder, pre-roll included, skipped frames zero-filled on the capture
 //! clock) and `--dump-mix FILE.wav` (mixed PCM handed to the playback ring).
 //!
+//! 5d-2a options (defaults unchanged): `--playback-target-frames N`,
+//! `--jitter-base-ms N`, `--jitter-min-ms N`, `--jitter-adaptive F`,
+//! `--jitter-smoothing N`, and `--dump-arrivals FILE.csv` (one CSV row per
+//! received AUDIO frame, recorded before the recv queue; contains real Opus
+//! payloads — keep it under `_smoke/` and never commit it).
+//!
 //! Flow: Connection → Join voice channel → `Command::Voice` → VoiceCall
 //! observes the Connection's `voice_endpoint` event → Noise handshake →
 //! `controls{send:true,receive:true}` → `AudioIo` capture/playback + ticker.
@@ -61,8 +67,14 @@ struct Args {
     vad_threshold: u16,
     vad_hangover_ms: u32,
     ptt_release_ms: u32,
+    playback_target_frames: usize,
+    jitter_base_ms: u32,
+    jitter_min_ms: u32,
+    jitter_adaptive: f64,
+    jitter_smoothing: f64,
     dump_sent: Option<std::path::PathBuf>,
     dump_mix: Option<std::path::PathBuf>,
+    dump_arrivals: Option<std::path::PathBuf>,
 }
 
 #[cfg(windows)]
@@ -89,8 +101,15 @@ fn parse_args() -> Result<Args, String> {
     let mut vad_threshold = ycall_voice::call::DEFAULT_VAD_RMS_THRESHOLD;
     let mut vad_hangover_ms = 300u32;
     let mut ptt_release_ms = ycall_voice::call::DEFAULT_PTT_RELEASE_DELAY_MS;
+    let mut playback_target_frames = 3usize;
+    let mut jitter_base_ms = ycall_voice::jitter::DEFAULT_BASE_DELAY_MS;
+    let mut jitter_min_ms = ycall_voice::jitter::DEFAULT_MIN_DELAY_MS;
+    let mut jitter_min_explicit = false;
+    let mut jitter_adaptive = ycall_voice::jitter::DEFAULT_ADAPTIVE_FACTOR;
+    let mut jitter_smoothing = ycall_voice::jitter::DEFAULT_JITTER_SMOOTHING;
     let mut dump_sent: Option<std::path::PathBuf> = None;
     let mut dump_mix: Option<std::path::PathBuf> = None;
+    let mut dump_arrivals: Option<std::path::PathBuf> = None;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
     while index < raw.len() {
@@ -156,6 +175,42 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("--ptt-release-ms 需要整数：{value}"))?;
             }
+            "--playback-target-frames" => {
+                let value = raw.get(index).ok_or("--playback-target-frames 缺少值")?;
+                index += 1;
+                playback_target_frames = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("--playback-target-frames 需要整数：{value}"))?;
+            }
+            "--jitter-base-ms" => {
+                let value = raw.get(index).ok_or("--jitter-base-ms 缺少值")?;
+                index += 1;
+                jitter_base_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--jitter-base-ms 需要整数：{value}"))?;
+            }
+            "--jitter-min-ms" => {
+                let value = raw.get(index).ok_or("--jitter-min-ms 缺少值")?;
+                index += 1;
+                jitter_min_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--jitter-min-ms 需要整数：{value}"))?;
+                jitter_min_explicit = true;
+            }
+            "--jitter-adaptive" => {
+                let value = raw.get(index).ok_or("--jitter-adaptive 缺少值")?;
+                index += 1;
+                jitter_adaptive = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("--jitter-adaptive 需要数字：{value}"))?;
+            }
+            "--jitter-smoothing" => {
+                let value = raw.get(index).ok_or("--jitter-smoothing 缺少值")?;
+                index += 1;
+                jitter_smoothing = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("--jitter-smoothing 需要数字：{value}"))?;
+            }
             "--dump-sent" => {
                 dump_sent = Some(
                     raw.get(index)
@@ -168,18 +223,33 @@ fn parse_args() -> Result<Args, String> {
                 dump_mix = Some(raw.get(index).ok_or("--dump-mix 缺少 WAV 文件路径")?.into());
                 index += 1;
             }
+            "--dump-arrivals" => {
+                dump_arrivals = Some(
+                    raw.get(index)
+                        .ok_or("--dump-arrivals 缺少 CSV 文件路径")?
+                        .into(),
+                );
+                index += 1;
+            }
             "--help" | "-h" => {
                 println!(
                     "用法: call --server http://HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
                      \x20      [--data-dir DIR] [--seconds N]\n\
                      \x20      [--list-devices] [--input-device NAME] [--output-device NAME]\n\
                      \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]\n\
-                     \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav]"
+                     \x20      [--playback-target-frames 1..5] [--jitter-base-ms N] [--jitter-min-ms N]\n\
+                     \x20      [--jitter-adaptive F] [--jitter-smoothing N]\n\
+                     \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav] [--dump-arrivals FILE.csv]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("未知参数：{other}")),
         }
+    }
+    if !jitter_min_explicit && jitter_base_ms != ycall_voice::jitter::DEFAULT_BASE_DELAY_MS {
+        // target >= base: lowering only base while min stays 60 would be a
+        // silent no-op, so follow base automatically (plan: min follows base).
+        jitter_min_ms = jitter_base_ms;
     }
     if list_devices {
         return Ok(Args {
@@ -196,14 +266,42 @@ fn parse_args() -> Result<Args, String> {
             vad_threshold,
             vad_hangover_ms,
             ptt_release_ms,
+            playback_target_frames,
+            jitter_base_ms,
+            jitter_min_ms,
+            jitter_adaptive,
+            jitter_smoothing,
             dump_sent,
             dump_mix,
+            dump_arrivals,
         });
     }
-    if let (Some(sent), Some(mix)) = (&dump_sent, &dump_mix)
-        && sent == mix
-    {
-        return Err("--dump-sent 与 --dump-mix 不能指向同一个文件".into());
+    if !(1..=5).contains(&playback_target_frames) {
+        return Err(format!(
+            "--playback-target-frames 需在 1..=5 之间（播放环容量 6 帧，默认 3）：{playback_target_frames}"
+        ));
+    }
+    ycall_voice::jitter::JitterConfig {
+        base_delay_ms: jitter_base_ms,
+        min_delay_ms: jitter_min_ms,
+        adaptive_factor: jitter_adaptive,
+        jitter_smoothing,
+        ..ycall_voice::jitter::JitterConfig::default()
+    }
+    .validate()?;
+    let dump_paths: [(&str, Option<&std::path::PathBuf>); 3] = [
+        ("--dump-sent", dump_sent.as_ref()),
+        ("--dump-mix", dump_mix.as_ref()),
+        ("--dump-arrivals", dump_arrivals.as_ref()),
+    ];
+    for (index, (first_name, first_path)) in dump_paths.iter().enumerate() {
+        for (second_name, second_path) in &dump_paths[index + 1..] {
+            if let (Some(first), Some(second)) = (first_path, second_path)
+                && first == second
+            {
+                return Err(format!("{first_name} 与 {second_name} 不能指向同一个文件"));
+            }
+        }
     }
     let server = server.ok_or("缺少 --server")?;
     let server = ycall_core::origin(&server)?;
@@ -229,8 +327,14 @@ fn parse_args() -> Result<Args, String> {
         vad_threshold,
         vad_hangover_ms,
         ptt_release_ms,
+        playback_target_frames,
+        jitter_base_ms,
+        jitter_min_ms,
+        jitter_adaptive,
+        jitter_smoothing,
         dump_sent,
         dump_mix,
+        dump_arrivals,
     })
 }
 
@@ -300,6 +404,24 @@ async fn run_async() -> Result<(), String> {
             args.vad_threshold, args.vad_hangover_ms
         );
     }
+    let default_tuning = args.playback_target_frames == 3
+        && args.jitter_base_ms == ycall_voice::jitter::DEFAULT_BASE_DELAY_MS
+        && args.jitter_min_ms == ycall_voice::jitter::DEFAULT_MIN_DELAY_MS
+        && args.jitter_adaptive == ycall_voice::jitter::DEFAULT_ADAPTIVE_FACTOR
+        && args.jitter_smoothing == ycall_voice::jitter::DEFAULT_JITTER_SMOOTHING;
+    println!(
+        "调优参数: 播放环目标水位 {} 帧 | 抖动 base {} ms / min {} ms / adaptive {} / smoothing {}{}",
+        args.playback_target_frames,
+        args.jitter_base_ms,
+        args.jitter_min_ms,
+        args.jitter_adaptive,
+        args.jitter_smoothing,
+        if default_tuning {
+            "（默认）"
+        } else {
+            "（试验覆盖）"
+        }
+    );
     if let Some(path) = &args.dump_sent {
         println!(
             "诊断 dump-sent: {}（实际送进 Opus 编码器的 48 kHz mono 帧；预滚含在内，跳过的静音按采集时钟补零）",
@@ -309,6 +431,12 @@ async fn run_async() -> Result<(), String> {
     if let Some(path) = &args.dump_mix {
         println!(
             "诊断 dump-mix: {}（混音后交给播放环形缓冲的 48 kHz mono PCM）",
+            path.display()
+        );
+    }
+    if let Some(path) = &args.dump_arrivals {
+        println!(
+            "诊断 dump-arrivals: {}（每次 recv 一行 CSV：arrival_us,seq,ts,epoch,len,slot,payload_b64；在入 recv 队列前记录；含真实语音载荷，请放 _smoke/ 勿提交）",
             path.display()
         );
     }
@@ -387,17 +515,27 @@ async fn run_async() -> Result<(), String> {
         hangover_frames: args.vad_hangover_ms.div_ceil(20),
         ..ycall_voice::VadConfig::default()
     };
-    let call_config = CallConfig {
+    let jitter_config = ycall_voice::JitterConfig {
+        base_delay_ms: args.jitter_base_ms,
+        min_delay_ms: args.jitter_min_ms,
+        adaptive_factor: args.jitter_adaptive,
+        jitter_smoothing: args.jitter_smoothing,
+        ..ycall_voice::JitterConfig::default()
+    };
+    let mut call_config = CallConfig {
         vad,
         ptt_mode: args.ptt,
         ptt_release_delay_ms: args.ptt_release_ms,
         dump_sent: args.dump_sent.clone(),
         dump_mix: args.dump_mix.clone(),
+        dump_arrivals: args.dump_arrivals.clone(),
         ..CallConfig::default()
     };
+    call_config.mixer.jitter = jitter_config;
     let audio_config = ycall_audio::AudioConfig {
         input_device: args.input_device.clone(),
         output_device: args.output_device.clone(),
+        target_level_frames: args.playback_target_frames,
         ..ycall_audio::AudioConfig::default()
     };
     let device_notes: Arc<std::sync::Mutex<Vec<String>>> =
@@ -467,7 +605,7 @@ async fn run_async() -> Result<(), String> {
                 last_report.elapsed().as_secs_f64(),
                 &previous,
                 &current,
-                args.dump_sent.is_some() || args.dump_mix.is_some(),
+                args.dump_sent.is_some() || args.dump_mix.is_some() || args.dump_arrivals.is_some(),
             );
             print_latency(&current);
             previous = current;
@@ -515,18 +653,24 @@ async fn run_async() -> Result<(), String> {
                 final_stats.stream_errors_device_changed,
                 final_stats.stream_errors_other,
             );
-            if args.dump_sent.is_some() || args.dump_mix.is_some() {
+            if args.dump_sent.is_some() || args.dump_mix.is_some() || args.dump_arrivals.is_some() {
                 println!(
-                    "诊断 dump: sent {} 帧（丢弃 {}）/ mix {} 帧（丢弃 {}）/ 错误 {}；文件: dump-sent={} dump-mix={}",
+                    "诊断 dump: sent {} 帧（丢弃 {}）/ mix {} 帧（丢弃 {}）/ arrivals {} 行（丢弃 {}、错误 {}）/ 错误 {}；文件: dump-sent={} dump-mix={} dump-arrivals={}",
                     final_stats.dump_sent_frames,
                     final_stats.dump_sent_dropped,
                     final_stats.dump_mix_frames,
                     final_stats.dump_mix_dropped,
+                    final_stats.dump_arrivals_frames,
+                    final_stats.dump_arrivals_dropped,
+                    final_stats.dump_arrivals_errors,
                     final_stats.dump_errors,
                     args.dump_sent
                         .as_ref()
                         .map_or_else(|| "—".to_owned(), |path| path.display().to_string()),
                     args.dump_mix
+                        .as_ref()
+                        .map_or_else(|| "—".to_owned(), |path| path.display().to_string()),
+                    args.dump_arrivals
                         .as_ref()
                         .map_or_else(|| "—".to_owned(), |path| path.display().to_string()),
                 );
@@ -564,11 +708,14 @@ fn print_stats(
     };
     let dump_suffix = if dump_enabled {
         format!(
-            " | dump sent {} 帧（丢 {}）/ mix {} 帧（丢 {}）/ 错误 {}",
+            " | dump sent {} 帧（丢 {}）/ mix {} 帧（丢 {}）/ arrivals {} 行（丢 {}、错 {}）/ 错误 {}",
             current.dump_sent_frames,
             current.dump_sent_dropped,
             current.dump_mix_frames,
             current.dump_mix_dropped,
+            current.dump_arrivals_frames,
+            current.dump_arrivals_dropped,
+            current.dump_arrivals_errors,
             current.dump_errors,
         )
     } else {

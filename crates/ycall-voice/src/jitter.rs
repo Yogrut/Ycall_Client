@@ -13,20 +13,29 @@ pub const DEFAULT_MAX_DELAY_MS: u32 = 200;
 pub const DEFAULT_MAX_BUFFER_MS: u32 = 500;
 pub const DEFAULT_MAX_CONCEAL: u32 = 5;
 pub const DEFAULT_GAP_RESET_MS: u32 = 500;
+/// Default multiplier on the EWMA arrival jitter in the target-delay formula.
+pub const DEFAULT_ADAPTIVE_FACTOR: f64 = 2.0;
+/// Default EWMA divisor: 1/16 is the RFC 3550 style smoothing factor
+/// (~16 packets).
+pub const DEFAULT_JITTER_SMOOTHING: f64 = 16.0;
 
 /// Recent `arrival - seq * 20ms` samples used for the playout anchor.
 const ANCHOR_WINDOW: usize = 100;
-/// EWMA divisor: 1/16 is the RFC 3550 style smoothing factor (~16 packets).
-const JITTER_SMOOTHING: f64 = 16.0;
 /// A timestamp jump larger than one second starts a new speech segment.
 const TS_JUMP_SAMPLES: u32 = 48_000;
 
 #[derive(Clone, Debug)]
 pub struct JitterConfig {
-    /// Baseline delay; target = clamp(base + 2 * J, min, max).
+    /// Baseline delay; target = clamp(base + adaptive_factor * J, min, max).
     pub base_delay_ms: u32,
     pub min_delay_ms: u32,
     pub max_delay_ms: u32,
+    /// Multiplier on the EWMA arrival jitter `J` in the target-delay formula
+    /// (default 2.0; 0.0 freezes the target at `base_delay_ms`).
+    pub adaptive_factor: f64,
+    /// EWMA divisor for arrival jitter: `J += (deviation - J) / smoothing`
+    /// (default 16.0 ≈ RFC 3550; lower reacts faster, higher is smoother).
+    pub jitter_smoothing: f64,
     /// Buffer cap; the oldest packet is dropped above this.
     pub max_buffer_ms: u32,
     /// Conceal at most this many consecutive missing frames, then Silence/resync.
@@ -41,10 +50,50 @@ impl Default for JitterConfig {
             base_delay_ms: DEFAULT_BASE_DELAY_MS,
             min_delay_ms: DEFAULT_MIN_DELAY_MS,
             max_delay_ms: DEFAULT_MAX_DELAY_MS,
+            adaptive_factor: DEFAULT_ADAPTIVE_FACTOR,
+            jitter_smoothing: DEFAULT_JITTER_SMOOTHING,
             max_buffer_ms: DEFAULT_MAX_BUFFER_MS,
             max_conceal: DEFAULT_MAX_CONCEAL,
             gap_reset_ms: DEFAULT_GAP_RESET_MS,
         }
+    }
+}
+
+impl JitterConfig {
+    /// Validate the tuning ranges accepted by the `call --jitter-*` flags and
+    /// the offline replay tool. Defaults always pass.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(20..=400).contains(&self.base_delay_ms) {
+            return Err(format!(
+                "抖动基础 base_delay_ms 需在 20..=400 之间（当前 {}）",
+                self.base_delay_ms
+            ));
+        }
+        if self.min_delay_ms > self.base_delay_ms {
+            return Err(format!(
+                "抖动下限 min_delay_ms（{}）必须 ≤ 基础 base_delay_ms（{}）；target ≥ base，只降 min 不会降低延迟",
+                self.min_delay_ms, self.base_delay_ms
+            ));
+        }
+        if self.max_delay_ms < self.base_delay_ms || self.max_delay_ms > 500 {
+            return Err(format!(
+                "抖动上限 max_delay_ms 需在 base..=500 之间（base {}，当前 {}）",
+                self.base_delay_ms, self.max_delay_ms
+            ));
+        }
+        if !self.adaptive_factor.is_finite() || !(0.0..=4.0).contains(&self.adaptive_factor) {
+            return Err(format!(
+                "自适应系数 adaptive_factor 需在 0..=4 之间（当前 {}）",
+                self.adaptive_factor
+            ));
+        }
+        if !self.jitter_smoothing.is_finite() || !(2.0..=64.0).contains(&self.jitter_smoothing) {
+            return Err(format!(
+                "EWMA 平滑系数 jitter_smoothing 需在 2..=64 之间（当前 {}）",
+                self.jitter_smoothing
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -161,7 +210,7 @@ impl JitterBuffer {
     /// Current playout target in milliseconds: clamp(base + 2J, min, max),
     /// rounded to whole 20 ms frames.
     pub fn target_delay_ms(&self) -> u32 {
-        let raw = self.config.base_delay_ms as f64 + 2.0 * self.jitter_ms;
+        let raw = self.config.base_delay_ms as f64 + self.config.adaptive_factor * self.jitter_ms;
         let clamped = raw.clamp(
             self.config.min_delay_ms as f64,
             self.config.max_delay_ms as f64,
@@ -254,7 +303,7 @@ impl JitterBuffer {
                 * 1000.0;
             let expected_ms = (rel - prev_rel) as f64 * f64::from(FRAME_MS);
             let deviation = (delta_arrival_ms - expected_ms).abs();
-            self.jitter_ms += (deviation - self.jitter_ms) / JITTER_SMOOTHING;
+            self.jitter_ms += (deviation - self.jitter_ms) / self.config.jitter_smoothing.max(1.0);
         }
         self.last_arrival = Some((arrival, rel));
         if late {
@@ -973,5 +1022,127 @@ mod tests {
                 rate * 100.0
             );
         }
+    }
+
+    #[test]
+    fn jitter_config_defaults_keep_existing_values_and_new_defaults() {
+        let config = JitterConfig::default();
+        assert_eq!(config.base_delay_ms, 60);
+        assert_eq!(config.min_delay_ms, 60);
+        assert_eq!(config.max_delay_ms, 200);
+        assert_eq!(config.max_buffer_ms, 500);
+        assert_eq!(config.max_conceal, 5);
+        assert_eq!(config.gap_reset_ms, 500);
+        assert_eq!(config.adaptive_factor, 2.0);
+        assert_eq!(config.jitter_smoothing, 16.0);
+        assert_eq!(DEFAULT_ADAPTIVE_FACTOR, 2.0);
+        assert_eq!(DEFAULT_JITTER_SMOOTHING, 16.0);
+        let mut default = JitterBuffer::new();
+        default.jitter_ms = 40.0;
+        assert_eq!(default.target_delay_ms(), 140, "60 + 2 * 40");
+        // The window/segment limits are unchanged.
+        assert_eq!(DEFAULT_BASE_DELAY_MS, 60);
+        assert_eq!(DEFAULT_MIN_DELAY_MS, 60);
+        assert_eq!(DEFAULT_MAX_DELAY_MS, 200);
+    }
+
+    #[test]
+    fn adaptive_factor_scales_the_jitter_term_of_the_target() {
+        let target = |factor: f64| {
+            let mut jitter = JitterBuffer::with_config(JitterConfig {
+                adaptive_factor: factor,
+                ..JitterConfig::default()
+            });
+            jitter.jitter_ms = 40.0;
+            jitter.target_delay_ms()
+        };
+        // 60 + factor * 40, rounded to the 20 ms grid: all multiples of 20.
+        assert_eq!(target(2.0), 140);
+        assert_eq!(target(1.5), 120);
+        assert_eq!(target(1.0), 100);
+        assert_eq!(target(0.0), 60, "factor 0 freezes the target at base");
+        // min/max clamping still applies with a custom factor.
+        let mut clamped = JitterBuffer::with_config(JitterConfig {
+            adaptive_factor: 1.0,
+            min_delay_ms: 40,
+            max_delay_ms: 100,
+            ..JitterConfig::default()
+        });
+        clamped.jitter_ms = 500.0;
+        assert_eq!(clamped.target_delay_ms(), 100);
+        clamped.jitter_ms = 0.0;
+        assert_eq!(clamped.target_delay_ms(), 60);
+    }
+
+    #[test]
+    fn jitter_smoothing_changes_the_ewma_response() {
+        let jitter_after_one_step = |smoothing: f64| {
+            let mut jitter = JitterBuffer::with_config(JitterConfig {
+                jitter_smoothing: smoothing,
+                ..JitterConfig::default()
+            });
+            let t0 = Instant::now();
+            jitter.push(packet(0, 0, 0, &[]), t0);
+            // First deviation: a 100 ms gap where 20 ms was expected -> 80 ms.
+            jitter.push(packet(1, 0, 960, &[]), t0 + Duration::from_millis(100));
+            jitter.jitter_ms()
+        };
+        // J starts at 0; J += (80 - J) / smoothing.
+        let slow = jitter_after_one_step(16.0);
+        let fast = jitter_after_one_step(8.0);
+        assert!((slow - 5.0).abs() < 1e-6, "smoothing 16 -> 5.0, got {slow}");
+        assert!(
+            (fast - 10.0).abs() < 1e-6,
+            "smoothing 8 -> 10.0, got {fast}"
+        );
+        assert!(fast > slow, "a lower divisor must react faster");
+        // A non-positive smoothing value falls back to 1 instead of dividing
+        // by zero (CLI validates 2..=64; this guards direct library use).
+        let safe = jitter_after_one_step(0.0);
+        assert!(
+            (safe - 80.0).abs() < 1e-6,
+            "clamped divisor 1 -> 80, got {safe}"
+        );
+    }
+
+    #[test]
+    fn jitter_config_validate_rejects_out_of_range_tunings() {
+        assert!(JitterConfig::default().validate().is_ok());
+        let bad = [
+            JitterConfig {
+                base_delay_ms: 10,
+                ..JitterConfig::default()
+            },
+            JitterConfig {
+                min_delay_ms: 80,
+                ..JitterConfig::default()
+            },
+            JitterConfig {
+                max_delay_ms: 40,
+                ..JitterConfig::default()
+            },
+            JitterConfig {
+                adaptive_factor: 4.5,
+                ..JitterConfig::default()
+            },
+            JitterConfig {
+                jitter_smoothing: 1.0,
+                ..JitterConfig::default()
+            },
+        ];
+        for config in bad {
+            assert!(config.validate().is_err(), "should reject: {config:?}");
+        }
+        assert!(
+            JitterConfig {
+                base_delay_ms: 40,
+                min_delay_ms: 40,
+                adaptive_factor: 1.5,
+                jitter_smoothing: 8.0,
+                ..JitterConfig::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }

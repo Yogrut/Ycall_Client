@@ -1,6 +1,7 @@
 //! Ycall voice transport: Noise handshake over UDP, encrypted v2 audio frames,
 //! Opus encode/decode for 48 kHz mono 20 ms frames, per-speaker jitter buffers
 //! and a simple slot mixer. Audio devices are out of scope.
+mod arrival_dump;
 pub mod call;
 pub mod codec;
 mod dump;
@@ -8,6 +9,7 @@ mod events;
 pub mod fake_audio;
 pub mod jitter;
 pub mod mixer;
+pub mod replay;
 mod session;
 mod wallclock;
 mod wire;

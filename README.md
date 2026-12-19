@@ -244,3 +244,47 @@ cargo test -p ycall-voice --test call -- --ignored --nocapture
 - 命令：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline`，以及 ignored 的 `call`/`transport`/`codec_loopback`（`YCALL_SERVER_BIN`）。
 
 **阶段一真实设备 smoke（2026-12-19，本机回环、服务端与两端同机）**：两个 `call`（真实麦克风/耳机，`--no-vad`，11 s / 9 s）——`延迟估算` 稳定在 **185.1 ms** = 20.0(采集帧) + 10.2(采集回调) + 6.7(采集重采样) + 0.2(网络 RTT/2) + 80(抖动目标) + 58.0(播放水位) + 10.0(输出回调) + 0.0(输出重采样)，RTT 0.3–1.6 ms；**新水位统计 min 1.90 / max 3.90（当前 2.90）**，underrun 0；启动 1 次输入 Xrun 打印了带 UTC + 最近 RTT 的事件行；缓冲最大 6 包（未达 15，不触发高水位事件）。注意：此处服务端与两端同机 → network 项≈0，仅验证格式与数值 sanity；EasyTier 网络下的基线/对比在阶段二报告里。
+
+## 语音通话 5d-2a：参数开关 + arrival trace + 离线重放
+
+阶段二拆成 2a / 2b。**2a（本节）**：`JitterConfig` 新字段 + `call` 调参开关、`--dump-arrivals`、离线重放工具与单测。**2b（尚未加入）**：`--input-file`、`--fake-audio`、dump timing sidecar、click 单机测量、trace 采集（含真人停顿 WAV+VAD、负载下载在录 trace 接收端）与最终试验。**默认值仍是 3 帧 / 60 ms / 60 ms / 2.0 / 16；不加新开关时行为不变。**
+
+### JitterConfig 新字段 + call 开关
+
+- `JitterConfig.adaptive_factor: f64`（默认 **2.0**）：`target = clamp(base + adaptive_factor × J, min, max)`（再按 20 ms 取整）。
+- `JitterConfig.jitter_smoothing: f64`（默认 **16.0**）：`J += (deviation − J) / smoothing.max(1.0)`（EWMA 除数）。
+- `JitterConfig::validate()`：`base 20..=400`、`min ≤ base`、`max ∈ base..=500`、`factor 0..=4`、`smoothing 2..=64`。
+- `call` 新开关（都不改默认）：`--playback-target-frames N`（1..=5，默认 3 → `AudioConfig.target_level_frames`）；`--jitter-base-ms N`（默认 60）；`--jitter-min-ms N`（默认 60；`min > base` 报错；**只给 `--jitter-base-ms <60` 时 min 自动跟随 base**，避免被默认 min=60 夹回而白改）；`--jitter-adaptive F`（默认 2.0）；`--jitter-smoothing N`（默认 16）。
+- 启动时打印 `调优参数: 播放环目标水位 N 帧 | 抖动 base X ms / min Y ms / adaptive A / smoothing S（默认|试验覆盖）`；非法值直接报错（`--playback-target-frames` 超出 1..=5、`JitterConfig::validate` 失败、dump 路径冲突）。
+
+### `--dump-arrivals FILE.csv`
+
+- 每次 `session.recv()` 返回的 AUDIO 帧写一行；**在入有界 recv 队列之前记录** → 队列满导致音频帧被丢时 trace 仍完整（丢帧照旧计入 `recv_queue_dropped`）。
+- CSV 列：`arrival_us,seq,ts,epoch,len,slot,payload_b64`。`arrival_us` = 从**首个收到 AUDIO 帧**起算的单调微秒；`len` = Opus 载荷字节数；`slot` 用于多 speaker 分轨；`payload_b64` = 原始 Opus 包（没有它就无法真实解码，PLC/FEC 统计会失真）。文件头有 `#` 注释说明。
+- 写入：`ArrivalDumpHandle`（`sync_channel(256)` + 独立线程 `ycall-dump-arrivals`，recv 任务只 `try_send`；不阻塞 recv 队列/回调）。`CallConfig.dump_arrivals`；`CallStats.dump_arrivals_frames / dump_arrivals_dropped / dump_arrivals_errors`，`dump_errors` 含 arrivals；`call` 每秒 dump 后缀与结束汇总加入 arrivals 计数。
+- **含真实语音载荷，不得入库**：只放 `_smoke/`（已 gitignore）；`.gitignore` 新增 `*.arrivals.csv`；不要把 trace 复制进仓库。
+- 2a 里采集 trace 仍需真实 `call`（`--fake-audio` / `--input-file` 在 2b 才有）。
+
+### 离线重放工具（主试验的判定工具）
+
+- 库 `ycall_voice::replay`：`ArrivalRow` / `ArrivalTrace` / `parse_arrivals_csv` / `parse_arrivals_file` / `ReplayOptions` / `ReplayCounts` / `ReplayPhaseSummary` / `ReplaySummary` / `replay_trace` / `replay_presets` / `parse_config_spec` / `describe_config`。示例：`examples/replay_arrivals.rs`。
+
+```powershell
+cargo run --release -p ycall-voice --example replay_arrivals -- `
+    --trace _smoke\trace-load.arrivals.csv --preset all `
+    [--slot 2] [--tail-ms 2000] [--phases 0,5,10,15] [--verbose] `
+    [--config "base=40,min=40,factor=1.5,smoothing=16,max=200"]
+```
+
+- **虚拟时钟、确定性**：每个 `(config, ticker 相位)` 新建 `JitterBuffer::with_config` + `VoiceDecoder`；tick 步进 20 ms（`arrival_us` 微秒），在 tick 前把 `arrival_us ≤ t` 的行按顺序 `push`（arrival 用真实到达时刻）；`target_delay_ms` 在 `[first_arrival, last_arrival]` 的 tick 上采样；**全部行已推送且缓冲为空即停**（`tail_ms` 只是上限，不制造 trace 结束后的伪 PLC/resync）；输出 `target p50/p95/max`（合并相位样本）与 `late / PLC / FEC / resync / played / overflow / decode_errors / new_segments` 等（`JitterStats`）。
+- **相位扫描**：默认 `--phases 0,5,10,15` ms（真实 ticker 与到达相位未知）；`--verbose` 打每相位；表格计数取各相位逐字段最大值（**worst**，保守护栏）。
+- 预设：`G0` 默认；`G2` base/min 40；`G3` factor 1.5；`G4` base 40 + factor 1.5；`G5` base 40 + factor 1.0（`G1` 是 ring 水位组，不改 JitterConfig，不能用重放判定）。`--config` 支持 `base/min/max/factor/smoothing`。
+- **FEC** 只在编码器开 LBRR 时非 0（当前默认关闭 → 0）；重放不包含网络/播放环/声卡，只评 JitterBuffer 行为。
+
+### 2a 测试
+
+- 单测：`jitter.rs` 新字段默认值（默认行为不变）、adaptive_factor 缩放/夹取、jitter_smoothing 对 EWMA 的影响、`validate`；`replay.rs` CSV 往返/错误解析、clean trace 4 相位确定性（played 60、late/PLC/resync 0、target 60）、**合成 5 包延迟 50 ms 到达 trace：G0 base60 全吸收（late 0）而 base40 出现 late/PLC**（证明能区分 20 ms 级差异）、presets/config 校验；`arrival_dump.rs` 写入→解析回环（payload/slot/µs）。
+- ignored（真实服务端 + FakeAudio）：`dump_arrivals_records_trace_before_a_dropping_recv_queue_over_real_server` —— `recv_queue_frames: 1` + B 25 包 1 ms 突发 → `recv_queue_dropped > 0`，且 `dump_arrivals_frames == recv_frames`、trace 行数 == `recv_frames`、payload 可被真实 `VoiceDecoder` 解码。
+- 现有 8 项 ignored call 测试 + codec/transport 不回归；fmt/clippy/test 通过。
+
+**2a 真机 smoke（2026-12-19，本机回环）**：B 用 `--jitter-base-ms 40 --jitter-min-ms 40 --jitter-adaptive 1.5 --playback-target-frames 2 --dump-arrivals trace.arrivals.csv`，A 默认；B 日志显示 `调优参数 ...（试验覆盖）`、抖动目标 40→60 ms、水位 `1.90（min 0.90 / max 2.90）`、`underrun 0`、`arrivals 500 行（丢 0）`，`延迟估算` 约 125–145 ms（A 默认约 185 ms）。用该 trace 跑 `replay_arrivals --preset all`：500 行、真实 payload 全部解码成功、`played 500 / late 0 / PLC 0 / FEC 0 / resync 0 / decode_err 0`，target p50 分别为 G0 80 / G2 60 / G3 80 / G4 60 / G5 40 ms——证明采集→重放链路可用；EasyTier/负载对比在 2b。

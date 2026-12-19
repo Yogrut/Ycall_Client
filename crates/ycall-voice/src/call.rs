@@ -23,6 +23,7 @@
 //! quantise jitter estimation to the ticker cadence and break the adaptive
 //! playout delay.
 
+use crate::arrival_dump::ArrivalDumpHandle;
 use crate::codec::{FRAME_SAMPLES, VoiceEncoder};
 use crate::dump::{DumpCounters, DumpHandle};
 use crate::events::{
@@ -758,6 +759,12 @@ pub struct CallConfig {
     /// Diagnostic: write every mixed frame handed to the playback ring as a
     /// 48 kHz mono 16-bit WAV (dedicated writer thread + bounded queue).
     pub dump_mix: Option<PathBuf>,
+    /// Diagnostic: write one CSV row per received AUDIO frame, recorded
+    /// **before** the bounded receive queue (arrival_us,seq,ts,epoch,len,slot,
+    /// payload_b64 = original Opus packet). Dedicated writer thread + bounded
+    /// queue. The file contains real voice payloads: keep it under `_smoke/`
+    /// (gitignored via `*.arrivals.csv`).
+    pub dump_arrivals: Option<PathBuf>,
 }
 
 impl Default for CallConfig {
@@ -772,6 +779,7 @@ impl Default for CallConfig {
             device_stall_grace: DEFAULT_DEVICE_STALL_GRACE,
             dump_sent: None,
             dump_mix: None,
+            dump_arrivals: None,
         }
     }
 }
@@ -911,6 +919,12 @@ pub struct CallStats {
     pub dump_mix_dropped: u64,
     /// Writer-side errors from either WAV dump (I/O, bad frame index, …).
     pub dump_errors: u64,
+    /// Rows written by `--dump-arrivals` (zero padding does not exist here).
+    pub dump_arrivals_frames: u64,
+    /// Rows dropped because the arrival-dump queue was full/disconnected.
+    pub dump_arrivals_dropped: u64,
+    /// Writer-side errors from `--dump-arrivals`.
+    pub dump_arrivals_errors: u64,
     pub last_error: Option<String>,
 }
 
@@ -937,6 +951,7 @@ struct CallShared {
     max_input_rms_1s: AtomicU32,
     dump_sent: Option<Arc<DumpCounters>>,
     dump_mix: Option<Arc<DumpCounters>>,
+    dump_arrivals: Option<Arc<DumpCounters>>,
     /// Counters refreshed from `CallAudioStats` by the supervisor monitor (and
     /// therefore also current on the iteration that fails the call).
     stream_errors: AtomicU64,
@@ -954,6 +969,7 @@ impl CallShared {
         config: &CallConfig,
         dump_sent: Option<Arc<DumpCounters>>,
         dump_mix: Option<Arc<DumpCounters>>,
+        dump_arrivals: Option<Arc<DumpCounters>>,
     ) -> Self {
         let (stop_tx, _) = watch::channel(false);
         let _ = config;
@@ -976,6 +992,7 @@ impl CallShared {
             max_input_rms_1s: AtomicU32::new(0),
             dump_sent,
             dump_mix,
+            dump_arrivals,
             stream_errors: AtomicU64::new(0),
             stream_errors_xrun: AtomicU64::new(0),
             stream_errors_device_changed: AtomicU64::new(0),
@@ -1065,12 +1082,36 @@ impl VoiceCall {
     {
         // Diagnostic WAV dumps: counters live in CallShared; the handles own
         // the writer threads and are finalized at teardown (or on drop).
+        {
+            let paths: Vec<&PathBuf> = [
+                config.dump_sent.as_ref(),
+                config.dump_mix.as_ref(),
+                config.dump_arrivals.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            for (index, first) in paths.iter().enumerate() {
+                for second in &paths[index + 1..] {
+                    if first == second {
+                        return Err(format!(
+                            "诊断 dump 文件不能指向同一个路径：{}",
+                            first.display()
+                        ));
+                    }
+                }
+            }
+        }
         let dump_sent_counters = config
             .dump_sent
             .as_ref()
             .map(|_| Arc::new(DumpCounters::default()));
         let dump_mix_counters = config
             .dump_mix
+            .as_ref()
+            .map(|_| Arc::new(DumpCounters::default()));
+        let dump_arrivals_counters = config
+            .dump_arrivals
             .as_ref()
             .map(|_| Arc::new(DumpCounters::default()));
         let dump_sent_handle = match (&config.dump_sent, &dump_sent_counters) {
@@ -1081,10 +1122,17 @@ impl VoiceCall {
             (Some(path), Some(counters)) => Some(DumpHandle::start_mix(path, counters.clone())?.0),
             _ => None,
         };
+        let dump_arrivals_handle = match (&config.dump_arrivals, &dump_arrivals_counters) {
+            (Some(path), Some(counters)) => {
+                Some(ArrivalDumpHandle::start(path, counters.clone())?.0)
+            }
+            _ => None,
+        };
         let shared = Arc::new(CallShared::new(
             &config,
             dump_sent_counters,
             dump_mix_counters,
+            dump_arrivals_counters,
         ));
         if config.ptt_mode {
             shared.state.set_ptt_mode(true);
@@ -1101,6 +1149,7 @@ impl VoiceCall {
                     open_audio,
                     dump_sent_handle,
                     dump_mix_handle,
+                    dump_arrivals_handle,
                 ) {
                     thread_shared.fail(&error);
                 }
@@ -1246,7 +1295,23 @@ impl VoiceCall {
                 + shared
                     .dump_mix
                     .as_ref()
+                    .map_or(0, |c| c.errors.load(Ordering::Relaxed))
+                + shared
+                    .dump_arrivals
+                    .as_ref()
                     .map_or(0, |c| c.errors.load(Ordering::Relaxed)),
+            dump_arrivals_frames: shared
+                .dump_arrivals
+                .as_ref()
+                .map_or(0, |c| c.frames.load(Ordering::Relaxed)),
+            dump_arrivals_dropped: shared
+                .dump_arrivals
+                .as_ref()
+                .map_or(0, |c| c.dropped.load(Ordering::Relaxed)),
+            dump_arrivals_errors: shared
+                .dump_arrivals
+                .as_ref()
+                .map_or(0, |c| c.errors.load(Ordering::Relaxed)),
             last_error: self.last_error(),
         }
     }
@@ -1299,6 +1364,7 @@ impl Drop for VoiceCall {
 // Supervisor thread: endpoint → handshake → controls → audio/threads → monitor
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn supervise<A, F>(
     shared: Arc<CallShared>,
     connection: Arc<Connection>,
@@ -1307,6 +1373,7 @@ fn supervise<A, F>(
     open_audio: F,
     dump_sent: Option<DumpHandle>,
     dump_mix: Option<DumpHandle>,
+    dump_arrivals: Option<ArrivalDumpHandle>,
 ) -> Result<(), String>
 where
     A: CallAudio + 'static,
@@ -1317,7 +1384,14 @@ where
         .build()
         .map_err(|error| format!("无法创建语音运行时：{error}"))?;
     runtime.block_on(supervise_async(
-        shared, connection, identity, config, open_audio, dump_sent, dump_mix,
+        shared,
+        connection,
+        identity,
+        config,
+        open_audio,
+        dump_sent,
+        dump_mix,
+        dump_arrivals,
     ))
 }
 
@@ -1381,6 +1455,7 @@ fn emit_jitter_event(shared: &CallShared, event: &JitterEvent) {
     println!("{}", format_jitter_event(event, rtt_last_ms));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervise_async<A, F>(
     shared: Arc<CallShared>,
     connection: Arc<Connection>,
@@ -1389,6 +1464,7 @@ async fn supervise_async<A, F>(
     open_audio: F,
     dump_sent_handle: Option<DumpHandle>,
     dump_mix_handle: Option<DumpHandle>,
+    dump_arrivals_handle: Option<ArrivalDumpHandle>,
 ) -> Result<(), String>
 where
     A: CallAudio + 'static,
@@ -1396,6 +1472,7 @@ where
 {
     let dump_sent_sink = dump_sent_handle.as_ref().map(DumpHandle::sink);
     let dump_mix_sink = dump_mix_handle.as_ref().map(DumpHandle::sink);
+    let dump_arrivals_sink = dump_arrivals_handle.as_ref().map(ArrivalDumpHandle::sink);
     if !shared.state.begin() {
         return Err(format!(
             "VoiceCall 状态异常：无法从 {} 开始",
@@ -1505,8 +1582,10 @@ where
     // ---- 6. Receive task: recv → (AudioFrame, arrival Instant) → queue. ---
     let recv_shared = shared.clone();
     let recv_session = session.clone();
+    let recv_arrivals = dump_arrivals_sink.clone();
     let mut recv_stop = shared.stop_receiver();
     let recv_task = tokio::spawn(async move {
+        let mut arrival_origin: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = wait_for_stop(&mut recv_stop) => break,
@@ -1518,6 +1597,16 @@ where
                         // spacing rather than ticker-quantised times.
                         let arrival = Instant::now();
                         recv_shared.recv_frames.fetch_add(1, Ordering::Relaxed);
+                        // Record the arrival trace row BEFORE the bounded
+                        // receive queue: a full queue drops the audio frame
+                        // for playback, but the trace stays complete.
+                        if let Some(sink) = &recv_arrivals {
+                            let origin = *arrival_origin.get_or_insert(arrival);
+                            sink.arrival(
+                                arrival.saturating_duration_since(origin).as_micros() as u64,
+                                &frame,
+                            );
+                        }
                         if frame_tx.try_send((frame, arrival)).is_err() {
                             // Never block recv on a full queue: dropping the
                             // frame (and counting it) keeps PONG/READY drained.
@@ -1834,6 +1923,9 @@ where
     }
     if let Some(handle) = dump_mix_handle {
         handle.finish(None);
+    }
+    if let Some(handle) = dump_arrivals_handle {
+        handle.finish();
     }
     drop(session);
     outcome
@@ -2342,6 +2434,12 @@ mod tests {
         assert_eq!(DEFAULT_PTT_RELEASE_DELAY_MS, 100);
         assert!(config.dump_sent.is_none());
         assert!(config.dump_mix.is_none());
+        assert!(config.dump_arrivals.is_none());
+        assert_eq!(config.mixer.jitter.base_delay_ms, 60);
+        assert_eq!(config.mixer.jitter.min_delay_ms, 60);
+        assert_eq!(config.mixer.jitter.adaptive_factor, 2.0);
+        assert_eq!(config.mixer.jitter.jitter_smoothing, 16.0);
+        assert_eq!(config.mixer.jitter.max_delay_ms, 200);
     }
 
     #[test]
