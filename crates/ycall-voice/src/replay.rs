@@ -18,7 +18,7 @@
 //! reported counts are the worst value over those phases.
 
 use crate::codec::VoiceDecoder;
-use crate::jitter::{FRAME_MS, JitterBuffer, JitterConfig, JitterPacket};
+use crate::jitter::{FRAME_MS, JitterBuffer, JitterConfig, JitterPacket, TargetMode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -236,18 +236,30 @@ impl ReplayCounts {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReplayPhaseSummary {
     pub phase_ms: u16,
     pub target_ms_p50: u32,
     pub target_ms_p95: u32,
     pub target_ms_max: u32,
+    pub target_ms_mean: f32,
+    /// Maximum target over the whole phase timeline (includes the drain tail).
+    pub target_ms_worst: u32,
+    /// Spike episodes: target above `baseline p50 + 20 ms`.
+    pub spike_count: u32,
+    pub spike_unresolved: u32,
+    pub spike_unresolved_max_ms: u32,
+    /// Time from the target peak of a spike episode back to `baseline + 20 ms`.
+    pub spike_fallback_max_ms: u32,
+    pub spike_fallback_median_ms: u32,
     pub counts: ReplayCounts,
 }
 
 /// Result for one slot and one config. `worst` is the per-field maximum over
-/// the ticker phases (conservative for guardrails); target percentiles pool
-/// all target samples from every phase.
+/// the ticker phases (conservative for guardrails); target percentiles/mean
+/// pool all target samples from every phase within `[first_arrival,
+/// last_arrival]`; `target_ms_worst` and spike recovery also cover the drain
+/// tail. Spike baseline is the pooled target p50, threshold baseline + 20 ms.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplaySummary {
     pub slot: u8,
@@ -257,6 +269,13 @@ pub struct ReplaySummary {
     pub target_ms_p50: u32,
     pub target_ms_p95: u32,
     pub target_ms_max: u32,
+    pub target_ms_mean: f32,
+    pub target_ms_worst: u32,
+    pub spike_count: u32,
+    pub spike_unresolved: u32,
+    pub spike_unresolved_max_ms: u32,
+    pub spike_fallback_max_ms: u32,
+    pub spike_fallback_median_ms: u32,
     pub worst: ReplayCounts,
 }
 
@@ -268,6 +287,87 @@ fn percentile(sorted: &[u32], fraction: f64) -> u32 {
     sorted[index.min(sorted.len() - 1)]
 }
 
+fn median_from_sorted(sorted: &[u32]) -> u32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let middle = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[middle]
+    } else {
+        (sorted[middle - 1] + sorted[middle]) / 2
+    }
+}
+
+#[derive(Default)]
+struct SpikeStats {
+    count: u32,
+    unresolved: u32,
+    unresolved_max_ms: u32,
+    fallback_max_ms: u32,
+    fallback_median_ms: u32,
+    fallbacks: Vec<u32>,
+}
+
+/// Spike episodes are maximal runs of ticks with `target > baseline + 20 ms`.
+/// Recovery is measured from the episode's peak tick to the first later tick
+/// at or below that threshold. If the trace ends first, the episode is counted
+/// as unresolved and excluded from the fallback max/median; its observed
+/// high-target duration (peak → last tick) is tracked in `unresolved_max_ms`.
+fn spike_stats(timeline: &[(u64, u32)], baseline: u32) -> SpikeStats {
+    let threshold = baseline.saturating_add(FRAME_MS);
+    let mut stats = SpikeStats::default();
+    let mut index = 0usize;
+    while index < timeline.len() {
+        if timeline[index].1 <= threshold {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < timeline.len() && timeline[index].1 > threshold {
+            index += 1;
+        }
+        let end = index;
+        let mut peak = start;
+        for candidate in (start + 1)..end {
+            if timeline[candidate].1 > timeline[peak].1 {
+                peak = candidate;
+            }
+        }
+        let peak_time = timeline[peak].0;
+        let recovery = (end..timeline.len()).find(|&i| timeline[i].1 <= threshold);
+        match recovery {
+            Some(i) => {
+                let time = timeline[i].0;
+                let fallback_ms = (time.saturating_sub(peak_time) / 1000) as u32;
+                stats.count += 1;
+                stats.fallbacks.push(fallback_ms);
+            }
+            None => {
+                stats.unresolved += 1;
+                let last = timeline.last().map_or(peak_time, |(time, _)| *time);
+                let duration_ms = (last.saturating_sub(peak_time) / 1000) as u32;
+                stats.unresolved_max_ms = stats.unresolved_max_ms.max(duration_ms);
+                stats.count += 1;
+            }
+        }
+    }
+    if !stats.fallbacks.is_empty() {
+        let mut sorted = stats.fallbacks.clone();
+        sorted.sort_unstable();
+        stats.fallback_max_ms = *sorted.last().unwrap_or(&0);
+        stats.fallback_median_ms = median_from_sorted(&sorted);
+    }
+    stats
+}
+
+struct RawPhase {
+    phase_ms: u16,
+    targets: Vec<u32>,
+    timeline: Vec<(u64, u32)>,
+    counts: ReplayCounts,
+}
+
 fn replay_slot(
     rows: &[ArrivalRow],
     slot: u8,
@@ -277,7 +377,8 @@ fn replay_slot(
     let first_arrival = rows.first().map_or(0, |row| row.arrival_us);
     let last_arrival = rows.last().map_or(0, |row| row.arrival_us);
     let mut all_targets: Vec<u32> = Vec::new();
-    let mut phase_summaries: Vec<ReplayPhaseSummary> = Vec::new();
+    let mut all_target_sum = 0u64;
+    let mut raw_phases: Vec<RawPhase> = Vec::new();
     let mut worst = ReplayCounts::default();
     for &phase_ms in &options.phases_ms {
         let base = Instant::now();
@@ -288,6 +389,7 @@ fn replay_slot(
         };
         let mut next = 0usize;
         let mut targets: Vec<u32> = Vec::new();
+        let mut timeline: Vec<(u64, u32)> = Vec::new();
         // Phases are milliseconds; arrivals and the tick step are microseconds.
         let tick_step_us = u64::from(FRAME_MS) * 1000;
         let mut t_us = u64::from(phase_ms) * 1000;
@@ -308,8 +410,12 @@ fn replay_slot(
                 next += 1;
             }
             let _ = jitter.tick(base + Duration::from_micros(t_us), &mut decoder);
+            let target_now = jitter.target_delay_ms();
             if t_us >= first_arrival && t_us <= last_arrival {
-                targets.push(jitter.target_delay_ms());
+                targets.push(target_now);
+            }
+            if t_us >= first_arrival {
+                timeline.push((t_us, target_now));
             }
             if next >= rows.len() && jitter.buffered_packets() == 0 {
                 // Everything in the trace has been pushed and played/concealed;
@@ -340,18 +446,70 @@ fn replay_slot(
             end_grace_resumes: stats.end_grace_resumes,
         };
         worst.max_with(&counts);
-        let mut sorted = targets.clone();
-        sorted.sort_unstable();
-        all_targets.extend(targets);
-        phase_summaries.push(ReplayPhaseSummary {
+        all_target_sum += targets.iter().map(|&value| u64::from(value)).sum::<u64>();
+        all_targets.extend(targets.iter().copied());
+        raw_phases.push(RawPhase {
             phase_ms,
-            target_ms_p50: percentile(&sorted, 0.50),
-            target_ms_p95: percentile(&sorted, 0.95),
-            target_ms_max: sorted.last().copied().unwrap_or(0),
+            targets,
+            timeline,
             counts,
         });
     }
     all_targets.sort_unstable();
+    let baseline = percentile(&all_targets, 0.50);
+    let mut phase_summaries: Vec<ReplayPhaseSummary> = Vec::new();
+    let mut pooled_fallbacks: Vec<u32> = Vec::new();
+    let mut summary_spike_count = 0u32;
+    let mut summary_unresolved = 0u32;
+    let mut summary_unresolved_max = 0u32;
+    let mut summary_fallback_max = 0u32;
+    for raw in raw_phases {
+        let mut sorted = raw.targets.clone();
+        sorted.sort_unstable();
+        let mean = if raw.targets.is_empty() {
+            0.0
+        } else {
+            raw.targets.iter().map(|&value| value as f64).sum::<f64>() as f32
+                / raw.targets.len() as f32
+        };
+        let target_worst = raw
+            .timeline
+            .iter()
+            .map(|(_, target)| *target)
+            .max()
+            .unwrap_or(0);
+        let spikes = spike_stats(&raw.timeline, baseline);
+        pooled_fallbacks.extend(spikes.fallbacks.iter().copied());
+        summary_spike_count = summary_spike_count.max(spikes.count);
+        summary_unresolved = summary_unresolved.max(spikes.unresolved);
+        summary_unresolved_max = summary_unresolved_max.max(spikes.unresolved_max_ms);
+        summary_fallback_max = summary_fallback_max.max(spikes.fallback_max_ms);
+        phase_summaries.push(ReplayPhaseSummary {
+            phase_ms: raw.phase_ms,
+            target_ms_p50: percentile(&sorted, 0.50),
+            target_ms_p95: percentile(&sorted, 0.95),
+            target_ms_max: sorted.last().copied().unwrap_or(0),
+            target_ms_mean: mean,
+            target_ms_worst: target_worst,
+            spike_count: spikes.count,
+            spike_unresolved: spikes.unresolved,
+            spike_unresolved_max_ms: spikes.unresolved_max_ms,
+            spike_fallback_max_ms: spikes.fallback_max_ms,
+            spike_fallback_median_ms: spikes.fallback_median_ms,
+            counts: raw.counts,
+        });
+    }
+    pooled_fallbacks.sort_unstable();
+    let target_mean = if all_targets.is_empty() {
+        0.0
+    } else {
+        all_target_sum as f32 / all_targets.len() as f32
+    };
+    let summary_target_worst = phase_summaries
+        .iter()
+        .map(|phase| phase.target_ms_worst)
+        .max()
+        .unwrap_or(0);
     ReplaySummary {
         slot,
         packets: rows.len(),
@@ -360,6 +518,13 @@ fn replay_slot(
         target_ms_p50: percentile(&all_targets, 0.50),
         target_ms_p95: percentile(&all_targets, 0.95),
         target_ms_max: all_targets.last().copied().unwrap_or(0),
+        target_ms_mean: target_mean,
+        target_ms_worst: summary_target_worst,
+        spike_count: summary_spike_count,
+        spike_unresolved: summary_unresolved,
+        spike_unresolved_max_ms: summary_unresolved_max,
+        spike_fallback_max_ms: summary_fallback_max,
+        spike_fallback_median_ms: median_from_sorted(&pooled_fallbacks),
         worst,
     }
 }
@@ -400,6 +565,17 @@ pub fn replay_trace(
 /// jitter presets; they have no JitterConfig change).
 pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
     let base = JitterConfig::default();
+    let n0 = JitterConfig {
+        target_mode: TargetMode::Histogram,
+        warmup_packets: 4,
+        warmup_jump_frames: 5,
+        end_grace_ms: 60,
+        histogram_quantile: 0.97,
+        histogram_slow_forgetting: 0.9993,
+        histogram_fast_forgetting: 0.99,
+        histogram_min_packets: 100,
+        ..base.clone()
+    };
     vec![
         ("G0", base.clone()),
         (
@@ -433,6 +609,40 @@ pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
                 min_delay_ms: 40,
                 adaptive_factor: 1.0,
                 ..base.clone()
+            },
+        ),
+        ("N0", n0.clone()),
+        (
+            "N2",
+            JitterConfig {
+                histogram_fast_forgetting: 0.0,
+                ..n0.clone()
+            },
+        ),
+        (
+            "N3",
+            JitterConfig {
+                histogram_quantile: 0.95,
+                ..n0.clone()
+            },
+        ),
+        (
+            "N4",
+            JitterConfig {
+                warmup_packets: 0,
+                end_grace_ms: 0,
+                ..n0
+            },
+        ),
+        // Tuning candidate from a1/b1 only (EasyTier a-bob used only to
+        // validate afterwards): q=0.95 + max_delay=120. N0 stays the approved
+        // q=0.97/max=200 definition until review.
+        (
+            "N5",
+            JitterConfig {
+                histogram_quantile: 0.95,
+                max_delay_ms: 120,
+                ..n0.clone()
             },
         ),
     ]
@@ -478,9 +688,53 @@ pub fn parse_config_spec(spec: &str) -> Result<JitterConfig, String> {
                     .parse()
                     .map_err(|_| format!("--config smoothing 不是数字：`{value}`"))?
             }
+            "target" | "target_mode" => match value.to_ascii_lowercase().as_str() {
+                "ewma" => config.target_mode = TargetMode::Ewma,
+                "hist" | "histogram" => config.target_mode = TargetMode::Histogram,
+                _ => {
+                    return Err(format!(
+                        "--config target 需为 ewma 或 hist（得到 `{value}`）"
+                    ));
+                }
+            },
+            "quantile" | "q" => {
+                config.histogram_quantile = value
+                    .parse()
+                    .map_err(|_| format!("--config quantile 不是数字：`{value}`"))?
+            }
+            "slow" | "slow_forgetting" | "histogram_slow_forgetting" => {
+                config.histogram_slow_forgetting = value
+                    .parse()
+                    .map_err(|_| format!("--config slow 不是数字：`{value}`"))?
+            }
+            "fast" | "fast_forgetting" | "histogram_fast_forgetting" => {
+                config.histogram_fast_forgetting = value
+                    .parse()
+                    .map_err(|_| format!("--config fast 不是数字：`{value}`"))?
+            }
+            "min_packets" | "hist_min" | "histogram_min_packets" => {
+                config.histogram_min_packets = value
+                    .parse()
+                    .map_err(|_| format!("--config min_packets 不是整数：`{value}`"))?
+            }
+            "warmup" | "warmup_packets" => {
+                config.warmup_packets = value
+                    .parse()
+                    .map_err(|_| format!("--config warmup 不是整数：`{value}`"))?
+            }
+            "jump" | "warmup_jump_frames" | "seq_jump" => {
+                config.warmup_jump_frames = value
+                    .parse()
+                    .map_err(|_| format!("--config jump 不是整数：`{value}`"))?
+            }
+            "end_grace" | "end_grace_ms" => {
+                config.end_grace_ms = value
+                    .parse()
+                    .map_err(|_| format!("--config end_grace 不是整数：`{value}`"))?
+            }
             other => {
                 return Err(format!(
-                    "--config 未知键 `{other}`（可用 base/min/max/factor/smoothing）"
+                    "--config 未知键 `{other}`（可用 base/min/max/factor/smoothing/target/quantile/slow/fast/min_packets/warmup/jump/end_grace）"
                 ));
             }
         }
@@ -491,14 +745,41 @@ pub fn parse_config_spec(spec: &str) -> Result<JitterConfig, String> {
 
 /// Short human-readable config label used by the replay table.
 pub fn describe_config(config: &JitterConfig) -> String {
-    format!(
-        "base={} min={} max={} factor={} smoothing={}",
-        config.base_delay_ms,
-        config.min_delay_ms,
-        config.max_delay_ms,
-        config.adaptive_factor,
-        config.jitter_smoothing
-    )
+    match config.target_mode {
+        TargetMode::Ewma => {
+            let mut label = format!(
+                "ewma base={} min={} max={} factor={} smoothing={}",
+                config.base_delay_ms,
+                config.min_delay_ms,
+                config.max_delay_ms,
+                config.adaptive_factor,
+                config.jitter_smoothing
+            );
+            if config.warmup_packets > 0 {
+                label.push_str(&format!(
+                    " warmup={} jump={}",
+                    config.warmup_packets, config.warmup_jump_frames
+                ));
+            }
+            if config.end_grace_ms > 0 {
+                label.push_str(&format!(" end_grace={}", config.end_grace_ms));
+            }
+            label
+        }
+        TargetMode::Histogram => format!(
+            "hist q={} slow={} fast={} minpk={} base={} min={} max={} warmup={}/jump={} end_grace={}",
+            config.histogram_quantile,
+            config.histogram_slow_forgetting,
+            config.histogram_fast_forgetting,
+            config.histogram_min_packets,
+            config.base_delay_ms,
+            config.min_delay_ms,
+            config.max_delay_ms,
+            config.warmup_packets,
+            config.warmup_jump_frames,
+            config.end_grace_ms
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -694,5 +975,103 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
         assert!(describe_config(&cfg).contains("factor=1.5"));
+    }
+
+    #[test]
+    fn n_presets_set_the_approved_new_defaults_and_differ_as_expected() {
+        let presets = replay_presets();
+        let get = |name: &str| {
+            presets
+                .iter()
+                .find(|(candidate, _)| *candidate == name)
+                .map(|(_, config)| config.clone())
+                .unwrap_or_else(|| panic!("missing preset {name}"))
+        };
+        let n0 = get("N0");
+        assert_eq!(n0.target_mode, TargetMode::Histogram);
+        assert_eq!(n0.histogram_quantile, 0.97);
+        assert_eq!(n0.histogram_slow_forgetting, 0.9993);
+        assert_eq!(n0.histogram_fast_forgetting, 0.99);
+        assert_eq!(n0.histogram_min_packets, 100);
+        assert_eq!((n0.warmup_packets, n0.warmup_jump_frames), (4, 5));
+        assert_eq!(n0.end_grace_ms, 60);
+        assert_eq!(
+            (n0.base_delay_ms, n0.min_delay_ms, n0.max_delay_ms),
+            (60, 60, 200)
+        );
+        // Catch-up (step 4a/4b) is not implemented / default off in this round.
+
+        let n2 = get("N2");
+        assert_eq!(n2.histogram_fast_forgetting, 0.0);
+        assert_eq!(n2.target_mode, TargetMode::Histogram);
+        let n3 = get("N3");
+        assert_eq!(n3.histogram_quantile, 0.95);
+        let n4 = get("N4");
+        assert_eq!((n4.warmup_packets, n4.end_grace_ms), (0, 0));
+        assert_eq!(n4.target_mode, TargetMode::Histogram);
+        let n5 = get("N5");
+        assert_eq!(n5.histogram_quantile, 0.95);
+        assert_eq!(n5.max_delay_ms, 120);
+        assert_eq!(n5.histogram_fast_forgetting, 0.99);
+        assert_eq!(n5.target_mode, TargetMode::Histogram);
+        // G0 must remain the legacy EWMA default.
+        let g0 = get("G0");
+        assert_eq!(g0.target_mode, TargetMode::Ewma);
+        assert_eq!(g0.warmup_packets, 0);
+        assert_eq!(g0.end_grace_ms, 0);
+    }
+
+    #[test]
+    fn histogram_config_spec_parses_all_new_knobs_and_rejects_bad_values() {
+        let cfg = parse_config_spec(
+            "target=hist,quantile=0.95,slow=0.9993,fast=0,warmup=4,jump=5,end_grace=60,min_packets=10",
+        )
+        .unwrap();
+        assert_eq!(cfg.target_mode, TargetMode::Histogram);
+        assert_eq!(cfg.histogram_quantile, 0.95);
+        assert_eq!(cfg.histogram_slow_forgetting, 0.9993);
+        assert_eq!(cfg.histogram_fast_forgetting, 0.0);
+        assert_eq!((cfg.warmup_packets, cfg.warmup_jump_frames), (4, 5));
+        assert_eq!(cfg.end_grace_ms, 60);
+        assert_eq!(cfg.histogram_min_packets, 10);
+        assert!(parse_config_spec("target=bogus").is_err());
+        assert!(parse_config_spec("quantile=0.5").is_err());
+        assert!(parse_config_spec("warmup=99").is_err());
+        assert!(parse_config_spec("end_grace=999").is_err());
+    }
+
+    #[test]
+    fn spike_stats_measure_peak_to_recovery_and_unresolved_episodes() {
+        // baseline 60 → threshold 80. One spike: rises to 120, peaks at 200 at
+        // 2 s, recovers at 4 s → fallback 2000 ms.
+        let timeline = vec![
+            (0, 60),
+            (1_000_000, 120),
+            (2_000_000, 200),
+            (3_000_000, 100),
+            (4_000_000, 60),
+            (5_000_000, 60),
+        ];
+        let stats = spike_stats(&timeline, 60);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.unresolved, 0);
+        assert_eq!(stats.fallback_max_ms, 2000);
+        assert_eq!(stats.fallback_median_ms, 2000);
+        // Still high when the trace ends: unresolved, measured to the last tick.
+        let timeline = vec![
+            (0, 60),
+            (1_000_000, 200),
+            (2_000_000, 200),
+            (3_000_000, 150),
+        ];
+        let stats = spike_stats(&timeline, 60);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.unresolved, 1);
+        assert_eq!(stats.unresolved_max_ms, 2000);
+        assert_eq!(stats.fallback_max_ms, 0, "unresolved episodes are excluded");
+        assert_eq!(stats.fallback_median_ms, 0);
+        // No spike → zeros.
+        let stats = spike_stats(&[(0, 60), (1_000_000, 80), (2_000_000, 60)], 60);
+        assert_eq!((stats.count, stats.fallback_max_ms), (0, 0));
     }
 }

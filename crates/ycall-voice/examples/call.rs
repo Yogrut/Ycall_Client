@@ -72,6 +72,14 @@ struct Args {
     jitter_min_ms: u32,
     jitter_adaptive: f64,
     jitter_smoothing: f64,
+    jitter_target: ycall_voice::TargetMode,
+    jitter_quantile: f64,
+    jitter_slow_forgetting: f64,
+    jitter_fast_forgetting: f64,
+    jitter_hist_min: u32,
+    jitter_warmup_packets: u32,
+    jitter_warmup_jump: u32,
+    jitter_end_grace_ms: u32,
     dump_sent: Option<std::path::PathBuf>,
     dump_mix: Option<std::path::PathBuf>,
     dump_arrivals: Option<std::path::PathBuf>,
@@ -107,6 +115,14 @@ fn parse_args() -> Result<Args, String> {
     let mut jitter_min_explicit = false;
     let mut jitter_adaptive = ycall_voice::jitter::DEFAULT_ADAPTIVE_FACTOR;
     let mut jitter_smoothing = ycall_voice::jitter::DEFAULT_JITTER_SMOOTHING;
+    let mut jitter_target = ycall_voice::jitter::DEFAULT_TARGET_MODE;
+    let mut jitter_quantile = ycall_voice::jitter::DEFAULT_HISTOGRAM_QUANTILE;
+    let mut jitter_slow_forgetting = ycall_voice::jitter::DEFAULT_HISTOGRAM_SLOW_FORGETTING;
+    let mut jitter_fast_forgetting = ycall_voice::jitter::DEFAULT_HISTOGRAM_FAST_FORGETTING;
+    let mut jitter_hist_min = ycall_voice::jitter::DEFAULT_HISTOGRAM_MIN_PACKETS;
+    let mut jitter_warmup_packets = ycall_voice::jitter::DEFAULT_WARMUP_PACKETS;
+    let mut jitter_warmup_jump = ycall_voice::jitter::DEFAULT_WARMUP_JUMP_FRAMES;
+    let mut jitter_end_grace_ms = ycall_voice::jitter::DEFAULT_END_GRACE_MS;
     let mut dump_sent: Option<std::path::PathBuf> = None;
     let mut dump_mix: Option<std::path::PathBuf> = None;
     let mut dump_arrivals: Option<std::path::PathBuf> = None;
@@ -211,6 +227,64 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<f64>()
                     .map_err(|_| format!("--jitter-smoothing 需要数字：{value}"))?;
             }
+            "--jitter-target" => {
+                let value = raw.get(index).ok_or("--jitter-target 缺少值")?;
+                index += 1;
+                jitter_target = match value.to_ascii_lowercase().as_str() {
+                    "ewma" => ycall_voice::TargetMode::Ewma,
+                    "hist" | "histogram" => ycall_voice::TargetMode::Histogram,
+                    _ => return Err(format!("--jitter-target 需为 ewma 或 hist：{value}")),
+                };
+            }
+            "--jitter-quantile" => {
+                let value = raw.get(index).ok_or("--jitter-quantile 缺少值")?;
+                index += 1;
+                jitter_quantile = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("--jitter-quantile 需要数字：{value}"))?;
+            }
+            "--jitter-slow-forgetting" => {
+                let value = raw.get(index).ok_or("--jitter-slow-forgetting 缺少值")?;
+                index += 1;
+                jitter_slow_forgetting = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("--jitter-slow-forgetting 需要数字：{value}"))?;
+            }
+            "--jitter-fast-forgetting" => {
+                let value = raw.get(index).ok_or("--jitter-fast-forgetting 缺少值")?;
+                index += 1;
+                jitter_fast_forgetting = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("--jitter-fast-forgetting 需要数字：{value}"))?;
+            }
+            "--jitter-hist-min" => {
+                let value = raw.get(index).ok_or("--jitter-hist-min 缺少值")?;
+                index += 1;
+                jitter_hist_min = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--jitter-hist-min 需要整数：{value}"))?;
+            }
+            "--jitter-warmup-packets" => {
+                let value = raw.get(index).ok_or("--jitter-warmup-packets 缺少值")?;
+                index += 1;
+                jitter_warmup_packets = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--jitter-warmup-packets 需要整数：{value}"))?;
+            }
+            "--jitter-warmup-jump-frames" => {
+                let value = raw.get(index).ok_or("--jitter-warmup-jump-frames 缺少值")?;
+                index += 1;
+                jitter_warmup_jump = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--jitter-warmup-jump-frames 需要整数：{value}"))?;
+            }
+            "--jitter-end-grace-ms" => {
+                let value = raw.get(index).ok_or("--jitter-end-grace-ms 缺少值")?;
+                index += 1;
+                jitter_end_grace_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--jitter-end-grace-ms 需要整数：{value}"))?;
+            }
             "--dump-sent" => {
                 dump_sent = Some(
                     raw.get(index)
@@ -239,6 +313,9 @@ fn parse_args() -> Result<Args, String> {
                      \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]\n\
                      \x20      [--playback-target-frames 1..5] [--jitter-base-ms N] [--jitter-min-ms N]\n\
                      \x20      [--jitter-adaptive F] [--jitter-smoothing N]\n\
+                     \x20      [--jitter-target ewma|hist] [--jitter-quantile F] [--jitter-slow-forgetting F]\n\
+                     \x20      [--jitter-fast-forgetting F] [--jitter-hist-min N] [--jitter-warmup-packets N]\n\
+                     \x20      [--jitter-warmup-jump-frames N] [--jitter-end-grace-ms MS]\n\
                      \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav] [--dump-arrivals FILE.csv]"
                 );
                 std::process::exit(0);
@@ -271,6 +348,14 @@ fn parse_args() -> Result<Args, String> {
             jitter_min_ms,
             jitter_adaptive,
             jitter_smoothing,
+            jitter_target,
+            jitter_quantile,
+            jitter_slow_forgetting,
+            jitter_fast_forgetting,
+            jitter_hist_min,
+            jitter_warmup_packets,
+            jitter_warmup_jump,
+            jitter_end_grace_ms,
             dump_sent,
             dump_mix,
             dump_arrivals,
@@ -286,6 +371,14 @@ fn parse_args() -> Result<Args, String> {
         min_delay_ms: jitter_min_ms,
         adaptive_factor: jitter_adaptive,
         jitter_smoothing,
+        target_mode: jitter_target,
+        histogram_quantile: jitter_quantile,
+        histogram_slow_forgetting: jitter_slow_forgetting,
+        histogram_fast_forgetting: jitter_fast_forgetting,
+        histogram_min_packets: jitter_hist_min,
+        warmup_packets: jitter_warmup_packets,
+        warmup_jump_frames: jitter_warmup_jump,
+        end_grace_ms: jitter_end_grace_ms,
         ..ycall_voice::jitter::JitterConfig::default()
     }
     .validate()?;
@@ -332,6 +425,14 @@ fn parse_args() -> Result<Args, String> {
         jitter_min_ms,
         jitter_adaptive,
         jitter_smoothing,
+        jitter_target,
+        jitter_quantile,
+        jitter_slow_forgetting,
+        jitter_fast_forgetting,
+        jitter_hist_min,
+        jitter_warmup_packets,
+        jitter_warmup_jump,
+        jitter_end_grace_ms,
         dump_sent,
         dump_mix,
         dump_arrivals,
@@ -408,14 +509,30 @@ async fn run_async() -> Result<(), String> {
         && args.jitter_base_ms == ycall_voice::jitter::DEFAULT_BASE_DELAY_MS
         && args.jitter_min_ms == ycall_voice::jitter::DEFAULT_MIN_DELAY_MS
         && args.jitter_adaptive == ycall_voice::jitter::DEFAULT_ADAPTIVE_FACTOR
-        && args.jitter_smoothing == ycall_voice::jitter::DEFAULT_JITTER_SMOOTHING;
+        && args.jitter_smoothing == ycall_voice::jitter::DEFAULT_JITTER_SMOOTHING
+        && args.jitter_target == ycall_voice::jitter::DEFAULT_TARGET_MODE
+        && args.jitter_quantile == ycall_voice::jitter::DEFAULT_HISTOGRAM_QUANTILE
+        && args.jitter_slow_forgetting == ycall_voice::jitter::DEFAULT_HISTOGRAM_SLOW_FORGETTING
+        && args.jitter_fast_forgetting == ycall_voice::jitter::DEFAULT_HISTOGRAM_FAST_FORGETTING
+        && args.jitter_hist_min == ycall_voice::jitter::DEFAULT_HISTOGRAM_MIN_PACKETS
+        && args.jitter_warmup_packets == ycall_voice::jitter::DEFAULT_WARMUP_PACKETS
+        && args.jitter_warmup_jump == ycall_voice::jitter::DEFAULT_WARMUP_JUMP_FRAMES
+        && args.jitter_end_grace_ms == ycall_voice::jitter::DEFAULT_END_GRACE_MS;
     println!(
-        "调优参数: 播放环目标水位 {} 帧 | 抖动 base {} ms / min {} ms / adaptive {} / smoothing {}{}",
+        "调优参数: 播放环目标水位 {} 帧 | 抖动 base {} ms / min {} ms / adaptive {} / smoothing {} | 目标模式 {:?} quantile {} slow {} fast {} hist_min {} | warmup {} / seq跳变 {} | end_grace {} ms{}",
         args.playback_target_frames,
         args.jitter_base_ms,
         args.jitter_min_ms,
         args.jitter_adaptive,
         args.jitter_smoothing,
+        args.jitter_target,
+        args.jitter_quantile,
+        args.jitter_slow_forgetting,
+        args.jitter_fast_forgetting,
+        args.jitter_hist_min,
+        args.jitter_warmup_packets,
+        args.jitter_warmup_jump,
+        args.jitter_end_grace_ms,
         if default_tuning {
             "（默认）"
         } else {
@@ -520,6 +637,14 @@ async fn run_async() -> Result<(), String> {
         min_delay_ms: args.jitter_min_ms,
         adaptive_factor: args.jitter_adaptive,
         jitter_smoothing: args.jitter_smoothing,
+        target_mode: args.jitter_target,
+        histogram_quantile: args.jitter_quantile,
+        histogram_slow_forgetting: args.jitter_slow_forgetting,
+        histogram_fast_forgetting: args.jitter_fast_forgetting,
+        histogram_min_packets: args.jitter_hist_min,
+        warmup_packets: args.jitter_warmup_packets,
+        warmup_jump_frames: args.jitter_warmup_jump,
+        end_grace_ms: args.jitter_end_grace_ms,
         ..ycall_voice::JitterConfig::default()
     };
     let mut call_config = CallConfig {

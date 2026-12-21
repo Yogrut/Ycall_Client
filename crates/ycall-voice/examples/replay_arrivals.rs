@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p ycall-voice --example replay_arrivals -- \
-//!     --trace _smoke/trace-load.arrivals.csv --preset G0 --preset G2 --preset G3 \
+//!     --trace _smoke/trace-load.arrivals.csv --preset G0 --preset N0 --preset N2 \
 //!     [--config "base=40,min=40,factor=1.5,smoothing=16"] \
 //!     [--slot 2] [--tail-ms 2000] [--phases 0,5,10,15] [--verbose]
 //! ```
@@ -31,12 +31,13 @@ struct Args {
 
 fn print_help() {
     println!(
-        "用法: replay_arrivals --trace FILE.arrivals.csv [--preset G0|G2|G3|G4|G5|all]...\n\
-         \x20      [--config \"base=40,min=40,factor=1.5,smoothing=16,max=200\"]...\n\
+        "用法: replay_arrivals --trace FILE.arrivals.csv [--preset G0|G2|G3|G4|G5|N0|N2|N3|N4|N5|all]...\n\
+        \x20      [--config \"target=hist,quantile=0.97,warmup=4,end_grace=60\"]...\n\
          \x20      [--slot N] [--tail-ms 2000] [--phases 0,5,10,15] [--verbose]\n\
          \n\
          把同一份 arrival trace 喂给不同 JitterConfig 的 JitterBuffer（虚拟时钟、无网络）。\n\
-         默认只跑 G0；--preset all 跑 G0/G2/G3/G4/G5。\n\
+        默认只跑 G0；--preset all 跑 G0/G2/G3/G4/G5/N0/N2/N3/N4/N5\n\
+        （N5 = a1/b1 调参候选：q=0.95、max=120，其余同 N0；未改默认）。\n\
          G1 是播放环水位组，不改 JitterConfig，不能用本工具判定（见计划）。"
     );
 }
@@ -169,44 +170,66 @@ fn run() -> Result<(), String> {
         options.tail_ms
     );
     println!(
-        "{:<7} {:<48} slot | target p50 / p95 / max ms | late / PLC / FEC / resync | played / overflow / decode_err / segments",
+        "{:<7} {:<52} slot | target p50 / p95 / max ms | mean / worst | late | PLC mid/tail | FEC / resync | played / overflow / decode_err | warm-up skip / late / >100 / flag | fallback max/med ms (spikes, unres)",
         "config", "jitter settings"
     );
     for (name, config) in &entries {
         let summaries = replay_trace(&trace, config, &options)?;
         for summary in &summaries {
             println!(
-                "{:<7} {:<48} {:>4} | {:>4} / {:>4} / {:>4} ms | {:>5} / {:>4} / {:>3} / {:>5} | {:>5} / {:>4} / {:>4} / {:>4}",
+                "{:<7} {:<52} {:>4} | {:>4} / {:>4} / {:>4} | {:>5.1} / {:>4} | {:>5} | {:>4}/{:>4} | {:>3} / {:>5} | {:>5} / {:>5} / {:>4} | {:>4} / {:>4} / {:>4} / {:>4} | {:>4}/{:<4} ({}, {})",
                 name,
                 describe_config(config),
                 summary.slot,
                 summary.target_ms_p50,
                 summary.target_ms_p95,
                 summary.target_ms_max,
+                summary.target_ms_mean,
+                summary.target_ms_worst,
                 summary.worst.late,
-                summary.worst.plc,
+                summary.worst.plc_mid,
+                summary.worst.plc_tail,
                 summary.worst.fec,
                 summary.worst.resync,
                 summary.worst.played,
                 summary.worst.overflow,
                 summary.worst.decode_errors,
-                summary.worst.new_segments
+                summary.worst.warmup_skipped,
+                summary.worst.warmup_late,
+                summary.worst.warmup_delay_over_100ms,
+                summary.worst.warmup_flagged,
+                summary.spike_fallback_max_ms,
+                summary.spike_fallback_median_ms,
+                summary.spike_count,
+                summary.spike_unresolved
             );
             if args.verbose {
                 for phase in &summary.phases {
                     println!(
-                        "        phase {:>2} ms: target {} / {} / {} ms | late {} / PLC {} / FEC {} / resync {} | played {} / overflow {} / decode_err {} | silence {} / dup {} / segments {}",
+                        "        phase {:>2} ms: target {} / {} / {} ms (mean {:.1} / worst {}) | late {} / PLC mid {} tail {} / FEC {} / resync {} | played {} / overflow {} / decode_err {} | warm-up skip {} late {} >100 {} flag {} | fallback max {} med {} (spikes {}, unresolved {} max {} ms) | silence {} / dup {} / segments {}",
                         phase.phase_ms,
                         phase.target_ms_p50,
                         phase.target_ms_p95,
                         phase.target_ms_max,
+                        phase.target_ms_mean,
+                        phase.target_ms_worst,
                         phase.counts.late,
-                        phase.counts.plc,
+                        phase.counts.plc_mid,
+                        phase.counts.plc_tail,
                         phase.counts.fec,
                         phase.counts.resync,
                         phase.counts.played,
                         phase.counts.overflow,
                         phase.counts.decode_errors,
+                        phase.counts.warmup_skipped,
+                        phase.counts.warmup_late,
+                        phase.counts.warmup_delay_over_100ms,
+                        phase.counts.warmup_flagged,
+                        phase.spike_fallback_max_ms,
+                        phase.spike_fallback_median_ms,
+                        phase.spike_count,
+                        phase.spike_unresolved,
+                        phase.spike_unresolved_max_ms,
                         phase.counts.silence_ticks,
                         phase.counts.duplicates,
                         phase.counts.new_segments

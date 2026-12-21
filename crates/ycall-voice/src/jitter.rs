@@ -24,6 +24,31 @@ pub const DEFAULT_WARMUP_PACKETS: u32 = 0;
 pub const DEFAULT_WARMUP_JUMP_FRAMES: u32 = 5;
 /// Legacy default: 0 disables the client-side end-of-speech grace.
 pub const DEFAULT_END_GRACE_MS: u32 = 0;
+/// Legacy default target estimator; N0 switches to `Histogram`.
+pub const DEFAULT_TARGET_MODE: TargetMode = TargetMode::Ewma;
+pub const DEFAULT_HISTOGRAM_QUANTILE: f64 = 0.97;
+/// Slow histogram forgetting (NetEq-style; ~28.6 s mean memory at 50 pps).
+pub const DEFAULT_HISTOGRAM_SLOW_FORGETTING: f64 = 0.9993;
+/// Fast "spike guard" histogram forgetting (~2 s mean memory at 50 pps).
+pub const DEFAULT_HISTOGRAM_FAST_FORGETTING: f64 = 0.99;
+/// Below this many post-warm-up packets the histogram target falls back to
+/// `base_delay_ms`.
+pub const DEFAULT_HISTOGRAM_MIN_PACKETS: u32 = 100;
+/// Delay histogram resolution and range: 50 bins × 20 ms = 0..1000 ms.
+pub const HISTOGRAM_BUCKET_MS: u32 = 20;
+pub const HISTOGRAM_BINS: usize = 50;
+/// The target may use at most 3/4 of the buffer capacity (500 ms → 360 ms).
+pub const TARGET_BUFFER_FRACTION_NUM: u32 = 3;
+pub const TARGET_BUFFER_FRACTION_DEN: u32 = 4;
+
+/// How the playout target delay is estimated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetMode {
+    /// Legacy `base + adaptive_factor × EWMA jitter`.
+    Ewma,
+    /// Relative-arrival-delay histogram quantile (slow + fast spike guard).
+    Histogram,
+}
 
 /// Recent `arrival - seq * 20ms` samples used for the playout anchor.
 const ANCHOR_WINDOW: usize = 100;
@@ -57,6 +82,17 @@ pub struct JitterConfig {
     /// End-of-speech heuristic: when the buffer is empty and no packet arrived
     /// for this long, end the segment without PLC/resync (0 = legacy; N0: 60).
     pub end_grace_ms: u32,
+    /// Target estimator; legacy default `Ewma` (G0), N0 uses `Histogram`.
+    pub target_mode: TargetMode,
+    /// Quantile of the relative arrival delay histogram (N0: 0.97; try 0.95).
+    pub histogram_quantile: f64,
+    /// Slow histogram forgetting (N0: 0.9993).
+    pub histogram_slow_forgetting: f64,
+    /// Fast spike-guard histogram forgetting (N0: 0.99; 0 = disabled).
+    pub histogram_fast_forgetting: f64,
+    /// Cold-start threshold: below this many post-warm-up samples the target
+    /// falls back to `base_delay_ms` (N0: 100).
+    pub histogram_min_packets: u32,
 }
 
 impl Default for JitterConfig {
@@ -73,6 +109,11 @@ impl Default for JitterConfig {
             warmup_packets: DEFAULT_WARMUP_PACKETS,
             warmup_jump_frames: DEFAULT_WARMUP_JUMP_FRAMES,
             end_grace_ms: DEFAULT_END_GRACE_MS,
+            target_mode: DEFAULT_TARGET_MODE,
+            histogram_quantile: DEFAULT_HISTOGRAM_QUANTILE,
+            histogram_slow_forgetting: DEFAULT_HISTOGRAM_SLOW_FORGETTING,
+            histogram_fast_forgetting: DEFAULT_HISTOGRAM_FAST_FORGETTING,
+            histogram_min_packets: DEFAULT_HISTOGRAM_MIN_PACKETS,
         }
     }
 }
@@ -127,6 +168,37 @@ impl JitterConfig {
             return Err(format!(
                 "end_grace_ms 需在 0..=500 之间（当前 {}）",
                 self.end_grace_ms
+            ));
+        }
+        if !self.histogram_quantile.is_finite()
+            || !(0.90..=0.995).contains(&self.histogram_quantile)
+        {
+            return Err(format!(
+                "histogram_quantile 需在 0.90..=0.995 之间（当前 {}）",
+                self.histogram_quantile
+            ));
+        }
+        if !self.histogram_slow_forgetting.is_finite()
+            || !(0.98..=1.0).contains(&self.histogram_slow_forgetting)
+        {
+            return Err(format!(
+                "histogram_slow_forgetting 需在 0.98..=1.0 之间（当前 {}）",
+                self.histogram_slow_forgetting
+            ));
+        }
+        if !self.histogram_fast_forgetting.is_finite()
+            || (self.histogram_fast_forgetting != 0.0
+                && !(0.90..=1.0).contains(&self.histogram_fast_forgetting))
+        {
+            return Err(format!(
+                "histogram_fast_forgetting 需为 0（关闭）或 0.90..=1.0（当前 {}）",
+                self.histogram_fast_forgetting
+            ));
+        }
+        if self.histogram_min_packets > 10_000 {
+            return Err(format!(
+                "histogram_min_packets 需在 0..=10000 之间（当前 {}）",
+                self.histogram_min_packets
             ));
         }
         Ok(())
@@ -196,6 +268,56 @@ struct WarmupRecord {
     flagged_counted: bool,
 }
 
+/// 20 ms relative-arrival-delay histogram. Weights are unnormalized: every
+/// accepted packet decays all bins by `forgetting` and adds 1 to its bin, so
+/// `total` is the effective sample mass and quantiles are `q × total`.
+#[derive(Clone, Debug)]
+struct DelayHistogram {
+    weights: [f64; HISTOGRAM_BINS],
+    total: f64,
+}
+
+impl DelayHistogram {
+    fn new() -> Self {
+        Self {
+            weights: [0.0; HISTOGRAM_BINS],
+            total: 0.0,
+        }
+    }
+
+    fn update(&mut self, delay_ms: f64, forgetting: f64) {
+        let lambda = forgetting.clamp(0.0, 1.0);
+        if lambda < 1.0 {
+            for weight in &mut self.weights {
+                *weight *= lambda;
+            }
+            self.total *= lambda;
+        }
+        let delay = delay_ms.max(0.0);
+        let bin =
+            ((delay / f64::from(HISTOGRAM_BUCKET_MS)).floor() as usize).min(HISTOGRAM_BINS - 1);
+        self.weights[bin] += 1.0;
+        self.total += 1.0;
+    }
+
+    /// Upper edge (multiple of 20 ms) of the first bin where the cumulative
+    /// weight reaches `quantile`; conservative (ceil) rather than bin centre.
+    fn quantile_upper_ms(&self, quantile: f64) -> Option<u32> {
+        if self.total <= 0.0 {
+            return None;
+        }
+        let threshold = quantile.clamp(0.0, 1.0) * self.total;
+        let mut cumulative = 0.0;
+        for (index, weight) in self.weights.iter().enumerate() {
+            cumulative += weight;
+            if cumulative >= threshold {
+                return Some(((index as u32) + 1) * HISTOGRAM_BUCKET_MS);
+            }
+        }
+        Some((HISTOGRAM_BINS as u32) * HISTOGRAM_BUCKET_MS)
+    }
+}
+
 pub struct JitterBuffer {
     config: JitterConfig,
     epoch: Option<u16>,
@@ -211,6 +333,10 @@ pub struct JitterBuffer {
     /// `(arrival_ms, rel_seq)` samples for the sliding playout anchor.
     samples: VecDeque<(i64, i64)>,
     jitter_ms: f64,
+    slow_histogram: DelayHistogram,
+    fast_histogram: DelayHistogram,
+    /// Post-warm-up packets fed into the delay histograms (cold-start gate).
+    histogram_samples: u64,
     /// Previous packet in arrival order: `(arrival, rel_seq)` for the EWMA.
     last_arrival: Option<(Instant, i64)>,
     /// Previous packet in arrival order: `(arrival, ts)` for gap detection.
@@ -245,6 +371,9 @@ impl JitterBuffer {
             packets: BTreeMap::new(),
             samples: VecDeque::new(),
             jitter_ms: 0.0,
+            slow_histogram: DelayHistogram::new(),
+            fast_histogram: DelayHistogram::new(),
+            histogram_samples: 0,
             last_arrival: None,
             last_packet: None,
             consecutive_missing: 0,
@@ -285,9 +414,21 @@ impl JitterBuffer {
             .unwrap_or(0)
     }
 
-    /// Current playout target in milliseconds: clamp(base + 2J, min, max),
-    /// rounded to whole 20 ms frames.
+    /// Current playout target in milliseconds.
+    ///
+    /// * `Ewma` (legacy): `clamp(base + adaptive_factor × J, min, max)`, rounded
+    ///   to whole 20 ms frames.
+    /// * `Histogram` (N0): slow/fast 20 ms relative-arrival-delay histogram
+    ///   quantile, clamped to `[min_delay_ms, min(max_delay_ms, 75% buffer)]`;
+    ///   below `histogram_min_packets` samples it falls back to `base_delay_ms`.
     pub fn target_delay_ms(&self) -> u32 {
+        match self.config.target_mode {
+            TargetMode::Ewma => self.ewma_target_delay_ms(),
+            TargetMode::Histogram => self.histogram_target_delay_ms(),
+        }
+    }
+
+    fn ewma_target_delay_ms(&self) -> u32 {
         let raw = self.config.base_delay_ms as f64 + self.config.adaptive_factor * self.jitter_ms;
         let clamped = raw.clamp(
             self.config.min_delay_ms as f64,
@@ -295,6 +436,46 @@ impl JitterBuffer {
         );
         let rounded = (clamped / f64::from(FRAME_MS)).round() as u32 * FRAME_MS;
         rounded.clamp(self.config.min_delay_ms, self.config.max_delay_ms)
+    }
+
+    fn histogram_upper_bound_ms(&self) -> u32 {
+        let cap_ms = (self.config.max_buffer_ms / FRAME_MS * TARGET_BUFFER_FRACTION_NUM
+            / TARGET_BUFFER_FRACTION_DEN)
+            * FRAME_MS;
+        self.config
+            .max_delay_ms
+            .min(cap_ms)
+            .max(self.config.min_delay_ms)
+    }
+
+    fn histogram_target_delay_ms(&self) -> u32 {
+        let base = self.config.base_delay_ms;
+        if self.histogram_samples < u64::from(self.config.histogram_min_packets) {
+            return base.clamp(self.config.min_delay_ms, self.histogram_upper_bound_ms());
+        }
+        let quantile = self.config.histogram_quantile;
+        let slow = self
+            .slow_histogram
+            .quantile_upper_ms(quantile)
+            .unwrap_or(base);
+        let fast = if self.config.histogram_fast_forgetting > 0.0 {
+            self.fast_histogram.quantile_upper_ms(quantile).unwrap_or(0)
+        } else {
+            0
+        };
+        slow.max(fast)
+            .clamp(self.config.min_delay_ms, self.histogram_upper_bound_ms())
+    }
+
+    fn record_histogram(&mut self, delay_ms: i64) {
+        let delay = delay_ms.max(0) as f64;
+        self.slow_histogram
+            .update(delay, self.config.histogram_slow_forgetting);
+        if self.config.histogram_fast_forgetting > 0.0 {
+            self.fast_histogram
+                .update(delay, self.config.histogram_fast_forgetting);
+        }
+        self.histogram_samples += 1;
     }
 
     fn rel_ext(&self, seq: u16) -> i64 {
@@ -463,6 +644,21 @@ impl JitterBuffer {
                 delay_counted: false,
                 flagged_counted: false,
             });
+        }
+        if !is_warmup && self.config.target_mode == TargetMode::Histogram {
+            // Relative arrival delay = how much later than the earliest feasible
+            // playout slot (anchor + rel*20) the packet arrived. Use the anchor
+            // including this packet (a new minimum is the reference, delay 0);
+            // late packets use the current anchor and are included too: they are
+            // evidence the target is too low.
+            let arrival_ms = arrival.saturating_duration_since(self.origin).as_millis() as i64;
+            let candidate = arrival_ms - rel * i64::from(FRAME_MS);
+            let anchor = if late {
+                self.anchor_ms()
+            } else {
+                self.anchor_ms().min(candidate)
+            };
+            self.record_histogram(candidate - anchor);
         }
 
         if !is_warmup && let Some((prev_arrival, prev_rel)) = self.last_arrival {
@@ -1577,5 +1773,197 @@ mod tests {
         assert_eq!(stats.plc_tail_frames, 0);
         assert_eq!(stats.plc_mid_frames, 0);
         assert_eq!(stats.decode_errors, 0);
+    }
+
+    #[test]
+    fn delay_histogram_quantile_uses_upper_bin_edge_and_respects_q() {
+        let mut histogram = DelayHistogram::new();
+        for _ in 0..90 {
+            histogram.update(0.0, 1.0);
+        }
+        for _ in 0..5 {
+            histogram.update(100.0, 1.0);
+        }
+        for _ in 0..5 {
+            histogram.update(300.0, 1.0);
+        }
+        assert_eq!(histogram.quantile_upper_ms(0.90), Some(20));
+        assert_eq!(histogram.quantile_upper_ms(0.95), Some(120));
+        assert_eq!(histogram.quantile_upper_ms(0.97), Some(320));
+        // A delay beyond the 1000 ms range lands in the clamped last bin.
+        let mut overflow = DelayHistogram::new();
+        overflow.update(5000.0, 1.0);
+        assert_eq!(overflow.quantile_upper_ms(0.97), Some(1000));
+    }
+
+    #[test]
+    fn histogram_target_cold_start_fallback_and_buffer_capacity_cap() {
+        let cold = JitterConfig {
+            target_mode: TargetMode::Histogram,
+            base_delay_ms: 100,
+            min_delay_ms: 60,
+            max_delay_ms: 200,
+            histogram_min_packets: 10,
+            histogram_fast_forgetting: 0.0,
+            ..JitterConfig::default()
+        };
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::with_config(cold);
+        let push = |jitter: &mut JitterBuffer, seq: u16, at_ms: u64| {
+            jitter.push(
+                JitterPacket {
+                    seq,
+                    epoch: 0,
+                    ts: u32::from(seq) * 960,
+                    opus: Vec::new(),
+                },
+                base + Duration::from_millis(at_ms),
+            );
+        };
+        for seq in 0..9u16 {
+            push(&mut jitter, seq, u64::from(seq) * 20);
+        }
+        assert_eq!(
+            jitter.target_delay_ms(),
+            100,
+            "below histogram_min_packets falls back to base_delay_ms"
+        );
+        push(&mut jitter, 9, 180);
+        assert_eq!(
+            jitter.target_delay_ms(),
+            60,
+            "histogram q upper bin 20 clamps to min 60"
+        );
+
+        // 75% of max_buffer_ms = 150 ms → floor to 20 ms grid = 140 ms; this
+        // overrides a larger max_delay_ms (500).
+        let capped = JitterConfig {
+            target_mode: TargetMode::Histogram,
+            histogram_min_packets: 1,
+            max_delay_ms: 500,
+            max_buffer_ms: 200,
+            ..JitterConfig::default()
+        };
+        assert!(capped.validate().is_ok(), "{:?}", capped.validate());
+        let mut jitter = JitterBuffer::with_config(capped);
+        push(&mut jitter, 0, 0);
+        // 460 ms delay: arrival gap 480 ms is below gap_reset_ms (500), so it is
+        // measured by the histogram instead of starting a legacy new segment.
+        push(&mut jitter, 1, 480);
+        assert_eq!(jitter.target_delay_ms(), 140);
+    }
+
+    #[test]
+    fn histogram_fast_guard_reacts_to_burst_then_recovers_while_slow_only_stays_low() {
+        fn config(fast: f64) -> JitterConfig {
+            JitterConfig {
+                target_mode: TargetMode::Histogram,
+                histogram_quantile: 0.97,
+                histogram_slow_forgetting: 0.9993,
+                histogram_fast_forgetting: fast,
+                histogram_min_packets: 100,
+                ..JitterConfig::default()
+            }
+        }
+        let base = Instant::now();
+        let mut fast_guard = JitterBuffer::with_config(config(0.99));
+        let mut slow_only = JitterBuffer::with_config(config(0.0));
+        let push = |jitter: &mut JitterBuffer, seq: u16, at_ms: u64| {
+            jitter.push(
+                JitterPacket {
+                    seq,
+                    epoch: 0,
+                    ts: u32::from(seq) * 960,
+                    opus: Vec::new(),
+                },
+                base + Duration::from_millis(at_ms),
+            );
+        };
+        // 2000 normal packets (d = 0).
+        for seq in 0..2000u16 {
+            push(&mut fast_guard, seq, u64::from(seq) * 20);
+            push(&mut slow_only, seq, u64::from(seq) * 20);
+        }
+        assert_eq!(fast_guard.target_delay_ms(), 60);
+        assert_eq!(slow_only.target_delay_ms(), 60);
+
+        // A 5-packet burst 300-400 ms late is ~0.4% of slow mass (q97 unmoved)
+        // but ~5% of fast mass (q97 jumps; target clamps to max 200 ms).
+        for seq in 2000..2005u16 {
+            push(&mut fast_guard, seq, 40_400);
+            push(&mut slow_only, seq, 40_400);
+        }
+        assert_eq!(
+            slow_only.target_delay_ms(),
+            60,
+            "slow 0.9993 histogram must ignore a 5-packet burst"
+        );
+        assert_eq!(
+            fast_guard.target_delay_ms(),
+            200,
+            "fast 0.99 spike guard raises the target to the cap"
+        );
+
+        // 200 normal packets (d = 0) decay the fast histogram back to baseline.
+        for seq in 2005..2205u16 {
+            let at = u64::from(seq) * 20;
+            push(&mut fast_guard, seq, at);
+            push(&mut slow_only, seq, at);
+        }
+        assert_eq!(fast_guard.target_delay_ms(), 60);
+        assert_eq!(slow_only.target_delay_ms(), 60);
+    }
+
+    #[test]
+    fn histogram_target_skips_seq_jump_warmup_and_reports_flagged_delay() {
+        let config = JitterConfig {
+            target_mode: TargetMode::Histogram,
+            warmup_packets: 4,
+            warmup_jump_frames: 5,
+            histogram_min_packets: 10,
+            ..JitterConfig::default()
+        };
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::with_config(config);
+        let push = |jitter: &mut JitterBuffer, seq: u16, at_ms: u64| {
+            jitter.push(
+                JitterPacket {
+                    seq,
+                    epoch: 0,
+                    ts: u32::from(seq) * 960,
+                    opus: Vec::new(),
+                },
+                base + Duration::from_millis(at_ms),
+            );
+        };
+        // First run fills the histogram with zero-delay samples.
+        for seq in 0..100u16 {
+            push(&mut jitter, seq, u64::from(seq) * 20);
+        }
+        assert_eq!(jitter.target_delay_ms(), 60);
+
+        // Seq jump from 99 to 200. Pre-roll 200..203 arrives compressed, and the
+        // steady packets 204..213 are compressed to 10 ms spacing, which pulls
+        // the post-warm-up anchor down to -145 ms: the excluded warm-up delays
+        // would be 145/125/105/90 ms (3 flagged), while the accepted packets
+        // have zero delay and must not raise the target.
+        let mut arrivals: Vec<(u16, u64)> =
+            vec![(200, 3000), (201, 3000), (202, 3000), (203, 3005)];
+        for seq in 204..214u16 {
+            arrivals.push((seq, 3015 + u64::from(seq - 204) * 10));
+        }
+        for (seq, at) in arrivals {
+            push(&mut jitter, seq, at);
+        }
+        let stats = jitter.stats();
+        assert_eq!(stats.warmup_skipped, 4);
+        assert_eq!(stats.warmup_late, 0);
+        assert_eq!(stats.warmup_delay_over_100ms, 3);
+        assert_eq!(stats.warmup_flagged, 3);
+        assert_eq!(
+            jitter.target_delay_ms(),
+            60,
+            "warm-up packets must not enter the histogram target"
+        );
     }
 }
