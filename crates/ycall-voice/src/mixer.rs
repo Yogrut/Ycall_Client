@@ -56,6 +56,14 @@ pub struct MixerTotals {
     pub resyncs: u64,
     pub new_segments: u64,
     pub epoch_switches: u64,
+    pub plc_tail_frames: u64,
+    pub plc_mid_frames: u64,
+    pub warmup_skipped: u64,
+    pub warmup_late: u64,
+    pub warmup_delay_over_100ms: u64,
+    pub warmup_flagged: u64,
+    pub speech_ends: u64,
+    pub end_grace_resumes: u64,
 }
 
 impl MixerTotals {
@@ -71,6 +79,14 @@ impl MixerTotals {
         self.resyncs += stats.resyncs;
         self.new_segments += stats.new_segments;
         self.epoch_switches += stats.epoch_switches;
+        self.plc_tail_frames += stats.plc_tail_frames;
+        self.plc_mid_frames += stats.plc_mid_frames;
+        self.warmup_skipped += stats.warmup_skipped;
+        self.warmup_late += stats.warmup_late;
+        self.warmup_delay_over_100ms += stats.warmup_delay_over_100ms;
+        self.warmup_flagged += stats.warmup_flagged;
+        self.speech_ends += stats.speech_ends;
+        self.end_grace_resumes += stats.end_grace_resumes;
     }
 }
 

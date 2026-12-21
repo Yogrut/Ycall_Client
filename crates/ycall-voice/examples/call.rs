@@ -639,12 +639,14 @@ async fn run_async() -> Result<(), String> {
         }
         None => {
             println!(
-                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC {}，FEC {}；underrun {}；stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）",
+                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC 段中 {} / 段尾 {}（总 {}），FEC {}；underrun {}；stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）",
                 final_stats.sent_frames,
                 final_stats.recv_frames,
                 final_stats.mixer_totals.late,
                 final_stats.mixer_totals.overflow_dropped,
                 final_stats.mixer_totals.duplicates,
+                final_stats.mixer_totals.plc_mid_frames,
+                final_stats.mixer_totals.plc_tail_frames,
                 final_stats.mixer_totals.plc_frames,
                 final_stats.mixer_totals.fec_recovered,
                 final_stats.underruns,
@@ -722,7 +724,7 @@ fn print_stats(
         String::new()
     };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC {} / FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{}",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{}",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -733,6 +735,8 @@ fn print_stats(
         current.mixer_totals.late,
         current.mixer_totals.overflow_dropped,
         current.mixer_totals.duplicates,
+        current.mixer_totals.plc_mid_frames,
+        current.mixer_totals.plc_tail_frames,
         current.mixer_totals.plc_frames,
         current.mixer_totals.fec_recovered,
         current.mixer_totals.silence_ticks,

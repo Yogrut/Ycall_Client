@@ -18,6 +18,12 @@ pub const DEFAULT_ADAPTIVE_FACTOR: f64 = 2.0;
 /// Default EWMA divisor: 1/16 is the RFC 3550 style smoothing factor
 /// (~16 packets).
 pub const DEFAULT_JITTER_SMOOTHING: f64 = 16.0;
+/// Legacy defaults keep G0 behavior until the step-5 default switch.
+pub const DEFAULT_WARMUP_PACKETS: u32 = 0;
+/// A forward seq jump of at least this many frames marks a new speech run.
+pub const DEFAULT_WARMUP_JUMP_FRAMES: u32 = 5;
+/// Legacy default: 0 disables the client-side end-of-speech grace.
+pub const DEFAULT_END_GRACE_MS: u32 = 0;
 
 /// Recent `arrival - seq * 20ms` samples used for the playout anchor.
 const ANCHOR_WINDOW: usize = 100;
@@ -42,6 +48,15 @@ pub struct JitterConfig {
     pub max_conceal: u32,
     /// Arrival gap larger than this starts a new speech segment (no J sample).
     pub gap_reset_ms: u32,
+    /// Packets at the start of a **seq-jump** speech run excluded from jitter
+    /// estimation (0 = legacy; N0 uses 4). Arrival gaps / resync never enable
+    /// warm-up: a post-stall burst has contiguous seq and must be measured.
+    pub warmup_packets: u32,
+    /// Seq jump (forward, in frames) that marks a new speech run (default 5).
+    pub warmup_jump_frames: u32,
+    /// End-of-speech heuristic: when the buffer is empty and no packet arrived
+    /// for this long, end the segment without PLC/resync (0 = legacy; N0: 60).
+    pub end_grace_ms: u32,
 }
 
 impl Default for JitterConfig {
@@ -55,6 +70,9 @@ impl Default for JitterConfig {
             max_buffer_ms: DEFAULT_MAX_BUFFER_MS,
             max_conceal: DEFAULT_MAX_CONCEAL,
             gap_reset_ms: DEFAULT_GAP_RESET_MS,
+            warmup_packets: DEFAULT_WARMUP_PACKETS,
+            warmup_jump_frames: DEFAULT_WARMUP_JUMP_FRAMES,
+            end_grace_ms: DEFAULT_END_GRACE_MS,
         }
     }
 }
@@ -93,6 +111,24 @@ impl JitterConfig {
                 self.jitter_smoothing
             ));
         }
+        if self.warmup_packets > 32 {
+            return Err(format!(
+                "warmup_packets 需在 0..=32 之间（当前 {}）",
+                self.warmup_packets
+            ));
+        }
+        if !(1..=256).contains(&self.warmup_jump_frames) {
+            return Err(format!(
+                "warmup_jump_frames 需在 1..=256 之间（当前 {}）",
+                self.warmup_jump_frames
+            ));
+        }
+        if self.end_grace_ms > 500 {
+            return Err(format!(
+                "end_grace_ms 需在 0..=500 之间（当前 {}）",
+                self.end_grace_ms
+            ));
+        }
         Ok(())
     }
 }
@@ -129,6 +165,35 @@ pub struct JitterStats {
     pub resyncs: u64,
     pub new_segments: u64,
     pub epoch_switches: u64,
+    /// PLC frames while the buffer was empty at the frontier (legacy segment
+    /// tail, 5 per speech end). With end_grace they are suppressed.
+    pub plc_tail_frames: u64,
+    /// PLC frames while later packets of the same seq-contiguous run exist.
+    pub plc_mid_frames: u64,
+    /// Packets at a seq-jump speech start excluded from jitter estimation.
+    pub warmup_skipped: u64,
+    /// Of the warm-up packets: those counted late.
+    pub warmup_late: u64,
+    /// Of the warm-up packets: relative delay > 100 ms.
+    pub warmup_delay_over_100ms: u64,
+    /// Union: late OR delay > 100 ms among warm-up packets.
+    pub warmup_flagged: u64,
+    /// end_grace_ms ended a speech tail (no PLC/resync).
+    pub speech_ends: u64,
+    /// A seq-contiguous packet arrived after an end_grace end (same run).
+    pub end_grace_resumes: u64,
+}
+
+/// A warm-up packet kept until the post-warm-up anchor is known: delay > 100 ms
+/// is evaluated dynamically as the sliding-min anchor settles (or drops), then
+/// counted once per packet.
+#[derive(Clone, Copy, Debug)]
+struct WarmupRecord {
+    arrival_ms: i64,
+    rel: i64,
+    late: bool,
+    delay_counted: bool,
+    flagged_counted: bool,
 }
 
 pub struct JitterBuffer {
@@ -153,6 +218,15 @@ pub struct JitterBuffer {
     consecutive_missing: u32,
     started: bool,
     resync: bool,
+    /// Last forward seq baseline for seq-jump speech-start detection.
+    last_seq_seen: Option<u16>,
+    /// Remaining warm-up packets of the current seq-jump speech run.
+    warmup_remaining: u32,
+    /// Pending warm-up packets until the post-warm-up anchor is known; delay >
+    /// 100 ms / flagged statistics are evaluated dynamically and counted once.
+    warmup_records: Vec<WarmupRecord>,
+    /// end_grace_ms ended the current speech tail; a contiguous arrival resumes.
+    ended: bool,
     stats: JitterStats,
 }
 
@@ -176,6 +250,10 @@ impl JitterBuffer {
             consecutive_missing: 0,
             started: false,
             resync: false,
+            last_seq_seen: None,
+            warmup_remaining: 0,
+            warmup_records: Vec::new(),
+            ended: false,
             stats: JitterStats::default(),
         }
     }
@@ -241,6 +319,7 @@ impl JitterBuffer {
         self.consecutive_missing = 0;
         self.started = false;
         self.resync = false;
+        self.ended = false;
     }
 
     fn is_new_speech_segment(&self, arrival: Instant, ts: u32) -> bool {
@@ -256,29 +335,96 @@ impl JitterBuffer {
         ts_delta.unsigned_abs() > TS_JUMP_SAMPLES
     }
 
+    /// Re-evaluate pending warm-up packets against the current anchor. A
+    /// record is counted once for delay > 100 ms and once for the union
+    /// (late OR delay > 100 ms); `warmup_late` itself is counted at arrival.
+    fn update_warmup_records(&mut self) {
+        if self.warmup_records.is_empty() {
+            return;
+        }
+        let baseline = self.anchor_ms();
+        for record in &mut self.warmup_records {
+            let delay_ms = record.arrival_ms - baseline - record.rel * i64::from(FRAME_MS);
+            if delay_ms > 100 && !record.delay_counted {
+                record.delay_counted = true;
+                self.stats.warmup_delay_over_100ms += 1;
+            }
+            if (record.late || record.delay_counted) && !record.flagged_counted {
+                record.flagged_counted = true;
+                self.stats.warmup_flagged += 1;
+            }
+        }
+    }
+
+    /// Evaluate the previous run's pending warm-up records once more, then
+    /// forget them (called before a new seq-jump speech run / epoch switch).
+    fn flush_warmup_records(&mut self) {
+        self.update_warmup_records();
+        self.warmup_records.clear();
+    }
+
     pub fn push(&mut self, packet: JitterPacket, arrival: Instant) {
         self.stats.pushed += 1;
 
+        // --- speech-run detection by a forward seq jump, NOT by arrival gap or
+        // resync: a post-stall burst has contiguous seq and must be measured,
+        // while a real speech start after VAD silence has a seq jump. ---
+        let epoch_changed = self.epoch.is_some_and(|epoch| epoch != packet.epoch);
+        if epoch_changed {
+            self.flush_warmup_records();
+            self.last_seq_seen = None;
+            self.warmup_remaining = 0;
+        }
+        let seq_delta = self.last_seq_seen.map(|last| {
+            let raw = packet.seq.wrapping_sub(last);
+            if raw < 0x8000 {
+                i32::from(raw)
+            } else {
+                i32::from(raw) - 0x1_0000
+            }
+        });
+        let seq_jump = !epoch_changed
+            && seq_delta.is_some_and(|delta| delta >= self.config.warmup_jump_frames as i32);
+        let warmup_enabled = self.config.warmup_packets > 0;
+        let seq_jump_start = seq_jump && warmup_enabled;
+        if self.last_seq_seen.is_none() || seq_delta.is_some_and(|delta| delta >= 0) {
+            self.last_seq_seen = Some(packet.seq);
+        }
+        let was_ended = self.ended;
+
+        let mut old_new_segment = false;
         let restart = match self.epoch {
             None => true,
-            Some(epoch) if epoch != packet.epoch => {
+            Some(_) if epoch_changed => {
                 self.stats.epoch_switches += 1;
                 true
             }
             Some(_) if self.resync => true,
+            // After end_grace: a contiguous seq resumes the SAME speech run (no
+            // new segment / no warm-up); only a seq jump starts a new one.
+            Some(_) if was_ended => seq_jump,
             Some(_) => {
                 if self.is_new_speech_segment(arrival, packet.ts) {
-                    self.stats.new_segments += 1;
-                    // The gap sample is not fed into the jitter EWMA and the
-                    // old anchor window is discarded: a pause is not jitter.
+                    old_new_segment = true;
                     true
                 } else {
-                    false
+                    seq_jump_start
                 }
             }
         };
+        if seq_jump_start {
+            // Settle the previous run's warm-up statistics against its own
+            // anchor before begin() clears the anchor window.
+            self.flush_warmup_records();
+        }
         if restart {
+            if old_new_segment {
+                self.stats.new_segments += 1;
+            }
             self.begin(packet.epoch, packet.seq, arrival);
+        }
+        if seq_jump_start {
+            self.warmup_remaining = self.config.warmup_packets;
         }
 
         let rel = self.rel_ext(packet.seq);
@@ -296,7 +442,30 @@ impl JitterBuffer {
             self.next_rel = rel;
         }
 
-        if let Some((prev_arrival, prev_rel)) = self.last_arrival {
+        // --- seq-jump warm-up: exclude the first packets from jitter estimation
+        // (EWMA + delay histogram), but still play them and keep anchor samples. ---
+        let is_warmup = if self.warmup_remaining > 0 {
+            self.warmup_remaining -= 1;
+            true
+        } else {
+            false
+        };
+        if is_warmup {
+            self.stats.warmup_skipped += 1;
+            if late {
+                self.stats.warmup_late += 1;
+            }
+            let arrival_ms = arrival.saturating_duration_since(self.origin).as_millis() as i64;
+            self.warmup_records.push(WarmupRecord {
+                arrival_ms,
+                rel,
+                late,
+                delay_counted: false,
+                flagged_counted: false,
+            });
+        }
+
+        if !is_warmup && let Some((prev_arrival, prev_rel)) = self.last_arrival {
             let delta_arrival_ms = arrival
                 .saturating_duration_since(prev_arrival)
                 .as_secs_f64()
@@ -306,7 +475,14 @@ impl JitterBuffer {
             self.jitter_ms += (deviation - self.jitter_ms) / self.config.jitter_smoothing.max(1.0);
         }
         self.last_arrival = Some((arrival, rel));
+
+        let resumed_same_run = was_ended && !restart;
+        if resumed_same_run && !late {
+            self.ended = false;
+            self.stats.end_grace_resumes += 1;
+        }
         if late {
+            self.update_warmup_records();
             // Still evidence of arrival jitter, but it can no longer be played.
             return;
         }
@@ -325,9 +501,10 @@ impl JitterBuffer {
                 self.stats.overflow_dropped += 1;
             }
         }
+        self.update_warmup_records();
     }
 
-    fn conceal(&mut self, decoder: &mut VoiceDecoder) -> JitterOutput {
+    fn conceal(&mut self, decoder: &mut VoiceDecoder, tail: bool) -> JitterOutput {
         self.consecutive_missing += 1;
         if self.consecutive_missing > self.config.max_conceal {
             self.resync = true;
@@ -353,6 +530,11 @@ impl JitterBuffer {
         match decoder.decode(None) {
             Ok(pcm) => {
                 self.stats.plc_frames += 1;
+                if tail {
+                    self.stats.plc_tail_frames += 1;
+                } else {
+                    self.stats.plc_mid_frames += 1;
+                }
                 JitterOutput::Concealed(pcm)
             }
             Err(_) => {
@@ -378,8 +560,8 @@ impl JitterBuffer {
             return JitterOutput::Silence;
         }
 
-        let output = if let Some(packet) = self.packets.remove(&self.next_rel) {
-            match decoder.decode(Some(&packet.opus)) {
+        if let Some(packet) = self.packets.remove(&self.next_rel) {
+            let output = match decoder.decode(Some(&packet.opus)) {
                 Ok(pcm) => {
                     self.stats.played += 1;
                     self.consecutive_missing = 0;
@@ -387,12 +569,39 @@ impl JitterBuffer {
                 }
                 Err(_) => {
                     self.stats.decode_errors += 1;
-                    self.conceal(decoder)
+                    self.conceal(decoder, false)
                 }
+            };
+            self.next_rel += 1;
+            self.started = true;
+            return output;
+        }
+
+        if self.ended {
+            self.stats.silence_ticks += 1;
+            return JitterOutput::Silence;
+        }
+        if self.config.end_grace_ms > 0 && self.packets.is_empty() {
+            // Frontier with no queued later packets: wait silently for a short
+            // grace; if no packet arrives, end the speech tail WITHOUT the
+            // legacy 5-frame PLC + resync tail. `next_rel` must not advance so
+            // a contiguous packet arriving after the end can resume this run.
+            let quiet = self.last_arrival.is_none_or(|(at, _)| {
+                now.saturating_duration_since(at)
+                    >= Duration::from_millis(u64::from(self.config.end_grace_ms))
+            });
+            if quiet {
+                self.ended = true;
+                self.stats.speech_ends += 1;
             }
-        } else {
-            self.conceal(decoder)
-        };
+            self.stats.silence_ticks += 1;
+            return JitterOutput::Silence;
+        }
+
+        // Internal loss (later packets exist) with end_grace on, or any
+        // frontier loss in legacy mode (end_grace_ms == 0): conceal as before.
+        let tail = self.packets.is_empty();
+        let output = self.conceal(decoder, tail);
         self.next_rel += 1;
         self.started = true;
         output
@@ -1144,5 +1353,229 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn seq_jump_warmup_excludes_only_speech_starts_not_post_stall_bursts() {
+        let config = JitterConfig {
+            warmup_packets: 4,
+            warmup_jump_frames: 5,
+            ..JitterConfig::default()
+        };
+        let mut jitter = JitterBuffer::with_config(config);
+        let base = Instant::now();
+        let mut events: Vec<(u16, u64)> = Vec::new();
+        // First speech run: seq 0..9 at 20 ms spacing.
+        for seq in 0..10u16 {
+            events.push((seq, u64::from(seq) * 20));
+        }
+        // Network stall: seq 10..13 arrive as a burst after a 220 ms arrival
+        // gap, then seq 14..19 resume normally. Seq is contiguous, so none of
+        // these must be treated as a speech start / warm-up.
+        for seq in 10..14u16 {
+            events.push((seq, 400));
+        }
+        for seq in 14..20u16 {
+            events.push((seq, 420 + u64::from(seq - 14) * 20));
+        }
+        // Real speech start after silence: seq jumps from 19 to 40 (21 frames).
+        // Arrival burst is the sender pre-roll: seq 40..42 together, 43 at +5 ms.
+        events.extend([
+            (40, 900),
+            (41, 900),
+            (42, 900),
+            (43, 905),
+            (44, 925),
+            (45, 945),
+            (46, 965),
+            (47, 985),
+        ]);
+        let pushed = events.len() as u64;
+        for (seq, at_ms) in events {
+            jitter.push(
+                JitterPacket {
+                    seq,
+                    epoch: 0,
+                    ts: u32::from(seq) * 960,
+                    opus: Vec::new(),
+                },
+                base + Duration::from_millis(at_ms),
+            );
+        }
+        assert_eq!(jitter.stats().pushed, pushed);
+        assert_eq!(jitter.stats().warmup_skipped, 4);
+        assert_eq!(jitter.stats().warmup_late, 0);
+        assert_eq!(jitter.stats().warmup_delay_over_100ms, 0);
+        assert_eq!(jitter.stats().warmup_flagged, 0);
+    }
+
+    #[test]
+    fn warmup_flagged_counts_delay_over_100ms_against_post_warmup_anchor() {
+        let config = JitterConfig {
+            warmup_packets: 4,
+            warmup_jump_frames: 5,
+            ..JitterConfig::default()
+        };
+        let mut jitter = JitterBuffer::with_config(config);
+        let base = Instant::now();
+        let mut events: Vec<(u16, u64)> =
+            (0..10u16).map(|seq| (seq, u64::from(seq) * 20)).collect();
+        // Seq jump to 40 at t=900: pre-roll 40..43 arrives compressed, then the
+        // steady packets 44..51 arrive every 10 ms (network compression), which
+        // pulls the anchor down and makes the first pre-roll delays exceed 100 ms.
+        events.extend([
+            (40, 900),
+            (41, 900),
+            (42, 900),
+            (43, 905),
+            (44, 925),
+            (45, 935),
+            (46, 945),
+            (47, 955),
+            (48, 965),
+            (49, 975),
+            (50, 985),
+            (51, 995),
+        ]);
+        for (seq, at_ms) in events {
+            jitter.push(
+                JitterPacket {
+                    seq,
+                    epoch: 0,
+                    ts: u32::from(seq) * 960,
+                    opus: Vec::new(),
+                },
+                base + Duration::from_millis(at_ms),
+            );
+        }
+        assert_eq!(jitter.stats().warmup_skipped, 4);
+        assert_eq!(jitter.stats().warmup_late, 0);
+        assert_eq!(jitter.stats().warmup_delay_over_100ms, 2);
+        assert_eq!(jitter.stats().warmup_flagged, 2);
+    }
+
+    #[test]
+    fn end_grace_suppresses_tail_plc_and_contiguous_seq_resumes_same_run() {
+        let config = JitterConfig {
+            warmup_packets: 4,
+            warmup_jump_frames: 5,
+            end_grace_ms: 60,
+            ..JitterConfig::default()
+        };
+        let encoded = encode_plain(&sweep_signal(8));
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::with_config(config);
+        let mut decoder = VoiceDecoder::new().unwrap();
+        let events: Vec<(u64, JitterPacket)> = (0..6u16)
+            .map(|seq| {
+                (
+                    u64::from(seq) * 20,
+                    packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+                )
+            })
+            .collect();
+        let outputs = drive(&mut jitter, &mut decoder, base, events, 400);
+        assert_eq!(frames(&outputs).len(), 6);
+        // No legacy 5-frame tail PLC and no resync: end_grace ended the run.
+        assert_eq!(jitter.stats().played, 6);
+        assert_eq!(jitter.stats().plc_frames, 0);
+        assert_eq!(jitter.stats().plc_tail_frames, 0);
+        assert_eq!(jitter.stats().plc_mid_frames, 0);
+        assert_eq!(jitter.stats().resyncs, 0);
+        assert_eq!(jitter.stats().speech_ends, 1);
+        assert_eq!(jitter.stats().new_segments, 0);
+        assert_eq!(jitter.stats().warmup_skipped, 0);
+
+        // A seq-contiguous packet after the end (same speech run, delayed) must
+        // not start a new segment or a warm-up; it resumes and plays.
+        jitter.push(
+            packet(6, 0, 6 * 960, &encoded[6]),
+            base + Duration::from_millis(500),
+        );
+        let output = jitter.tick(base + Duration::from_millis(520), &mut decoder);
+        assert!(matches!(output, JitterOutput::Frame(_)));
+        assert_eq!(jitter.stats().played, 7);
+        assert_eq!(jitter.stats().speech_ends, 1);
+        assert_eq!(jitter.stats().end_grace_resumes, 1);
+        assert_eq!(jitter.stats().warmup_skipped, 0);
+        assert_eq!(jitter.stats().new_segments, 0);
+        assert_eq!(jitter.stats().plc_frames, 0);
+    }
+
+    #[test]
+    fn plc_split_counts_mid_loss_and_legacy_tail_separately() {
+        let encoded = encode_plain(&sweep_signal(8));
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::new();
+        let mut decoder = VoiceDecoder::new().unwrap();
+        // seq 4 is lost mid-speech; seq 0..3 and 5..7 arrive normally.
+        let mut events: Vec<(u64, JitterPacket)> = Vec::new();
+        for seq in [0u16, 1, 2, 3, 5, 6, 7] {
+            events.push((
+                u64::from(seq) * 20,
+                packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+            ));
+        }
+        let _ = drive(&mut jitter, &mut decoder, base, events, 400);
+        let stats = jitter.stats();
+        assert_eq!(
+            stats.plc_mid_frames, 1,
+            "missing seq 4 with later packets is mid PLC"
+        );
+        assert_eq!(
+            stats.plc_tail_frames, 5,
+            "legacy 5-frame tail after last packet"
+        );
+        assert_eq!(stats.plc_frames, 6);
+        assert_eq!(stats.resyncs, 1);
+        assert_eq!(
+            stats.plc_frames,
+            stats.plc_mid_frames + stats.plc_tail_frames
+        );
+    }
+
+    #[test]
+    fn post_stall_burst_after_end_grace_is_not_warmup_or_a_new_segment() {
+        let config = JitterConfig {
+            warmup_packets: 4,
+            warmup_jump_frames: 5,
+            end_grace_ms: 60,
+            ..JitterConfig::default()
+        };
+        let encoded = encode_plain(&sweep_signal(16));
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::with_config(config);
+        let mut decoder = VoiceDecoder::new().unwrap();
+        let mut events: Vec<(u64, JitterPacket)> = (0..10u16)
+            .map(|seq| {
+                (
+                    u64::from(seq) * 20,
+                    packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+                )
+            })
+            .collect();
+        // 720 ms later the network delivers seq 10..13 as one contiguous burst
+        // (the byte stream was stalled, not silent): same speech run, no warm-up.
+        for seq in 10..14u16 {
+            events.push((
+                900,
+                packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+            ));
+        }
+        let _ = drive(&mut jitter, &mut decoder, base, events, 1100);
+        let stats = jitter.stats();
+        assert_eq!(
+            stats.warmup_skipped, 0,
+            "contiguous seq after a stall is not warm-up"
+        );
+        assert_eq!(
+            stats.new_segments, 0,
+            "contiguous seq after end_grace is not a new segment"
+        );
+        assert!(stats.end_grace_resumes >= 1);
+        assert_eq!(stats.played, 14);
+        assert_eq!(stats.plc_tail_frames, 0);
+        assert_eq!(stats.plc_mid_frames, 0);
+        assert_eq!(stats.decode_errors, 0);
     }
 }

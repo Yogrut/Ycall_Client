@@ -199,6 +199,16 @@ pub struct ReplayCounts {
     pub new_segments: u64,
     pub silence_ticks: u64,
     pub duplicates: u64,
+    /// PLC at the segment tail (empty frontier) vs mid-segment (later packets exist).
+    pub plc_tail: u64,
+    pub plc_mid: u64,
+    /// Seq-jump warm-up exclusion statistics.
+    pub warmup_skipped: u64,
+    pub warmup_late: u64,
+    pub warmup_delay_over_100ms: u64,
+    pub warmup_flagged: u64,
+    pub speech_ends: u64,
+    pub end_grace_resumes: u64,
 }
 
 impl ReplayCounts {
@@ -213,6 +223,16 @@ impl ReplayCounts {
         self.new_segments = self.new_segments.max(other.new_segments);
         self.silence_ticks = self.silence_ticks.max(other.silence_ticks);
         self.duplicates = self.duplicates.max(other.duplicates);
+        self.plc_tail = self.plc_tail.max(other.plc_tail);
+        self.plc_mid = self.plc_mid.max(other.plc_mid);
+        self.warmup_skipped = self.warmup_skipped.max(other.warmup_skipped);
+        self.warmup_late = self.warmup_late.max(other.warmup_late);
+        self.warmup_delay_over_100ms = self
+            .warmup_delay_over_100ms
+            .max(other.warmup_delay_over_100ms);
+        self.warmup_flagged = self.warmup_flagged.max(other.warmup_flagged);
+        self.speech_ends = self.speech_ends.max(other.speech_ends);
+        self.end_grace_resumes = self.end_grace_resumes.max(other.end_grace_resumes);
     }
 }
 
@@ -310,6 +330,14 @@ fn replay_slot(
             new_segments: stats.new_segments,
             silence_ticks: stats.silence_ticks,
             duplicates: stats.duplicates,
+            plc_tail: stats.plc_tail_frames,
+            plc_mid: stats.plc_mid_frames,
+            warmup_skipped: stats.warmup_skipped,
+            warmup_late: stats.warmup_late,
+            warmup_delay_over_100ms: stats.warmup_delay_over_100ms,
+            warmup_flagged: stats.warmup_flagged,
+            speech_ends: stats.speech_ends,
+            end_grace_resumes: stats.end_grace_resumes,
         };
         worst.max_with(&counts);
         let mut sorted = targets.clone();
