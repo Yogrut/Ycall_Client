@@ -23,15 +23,31 @@ const MAX_DATAGRAM_DEFAULT: usize = 1200;
 const MAX_OPUS_DEFAULT: usize = 960;
 const RTT_PENDING_MAX: usize = 8;
 const RTT_PENDING_TTL: Duration = Duration::from_secs(5);
+/// RTT samples older than this are treated as stale (the probe runs at 1 Hz,
+/// so this tolerates two missed probes).
+pub const RTT_STALE_MS: u64 = 3000;
+/// Number of recent RTT samples kept for the outlier-resistant median.
+const RTT_RECENT_WINDOW: usize = 5;
 
 /// Round-trip samples measured with encrypted PING/PONG probes. `last_ms`,
-/// `min_ms` and `mean_ms` are milliseconds; `samples` counts completed probes.
+/// `min_ms`, `mean_ms` and `median_ms` (median of the last five samples) are
+/// milliseconds; `age_ms` is the age of the newest sample; `samples` counts
+/// completed probes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RttStats {
     pub last_ms: f64,
     pub min_ms: f64,
     pub mean_ms: f64,
+    pub median_ms: f64,
     pub samples: u64,
+    pub age_ms: u64,
+}
+
+impl RttStats {
+    /// A sample older than [`RTT_STALE_MS`] must not feed the latency estimate.
+    pub fn is_fresh(&self) -> bool {
+        self.age_ms <= RTT_STALE_MS
+    }
 }
 
 /// Probe bookkeeping for the RTT estimate. PING bodies carry an 8-byte token
@@ -45,6 +61,8 @@ pub(crate) struct RttTracker {
     min_us: AtomicU64,
     sum_us: AtomicU64,
     samples: AtomicU64,
+    recent_us: Mutex<VecDeque<u64>>,
+    last_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl RttTracker {
@@ -57,6 +75,8 @@ impl RttTracker {
             min_us: AtomicU64::new(u64::MAX),
             sum_us: AtomicU64::new(0),
             samples: AtomicU64::new(0),
+            recent_us: Mutex::new(VecDeque::new()),
+            last_at: Mutex::new(None),
         }
     }
 
@@ -107,10 +127,23 @@ impl RttTracker {
         self.min_us.fetch_min(micros, Ordering::Relaxed);
         self.sum_us.fetch_add(micros, Ordering::Relaxed);
         self.samples.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut recent) = self.recent_us.lock() {
+            recent.push_back(micros);
+            while recent.len() > RTT_RECENT_WINDOW {
+                recent.pop_front();
+            }
+        }
+        if let Ok(mut last_at) = self.last_at.lock() {
+            *last_at = Some(now);
+        }
         Some(micros as f64 / 1000.0)
     }
 
     pub(crate) fn snapshot(&self) -> Option<RttStats> {
+        self.snapshot_at(std::time::Instant::now())
+    }
+
+    pub(crate) fn snapshot_at(&self, now: std::time::Instant) -> Option<RttStats> {
         let samples = self.samples.load(Ordering::Relaxed);
         if samples == 0 {
             return None;
@@ -118,11 +151,34 @@ impl RttTracker {
         let last_us = self.last_us.load(Ordering::Relaxed);
         let min_us = self.min_us.load(Ordering::Relaxed);
         let sum_us = self.sum_us.load(Ordering::Relaxed);
+        let mut recent: Vec<u64> = self
+            .recent_us
+            .lock()
+            .map(|guard| guard.iter().copied().collect())
+            .unwrap_or_default();
+        recent.sort_unstable();
+        let median_us = if recent.is_empty() {
+            last_us
+        } else if recent.len() % 2 == 1 {
+            recent[recent.len() / 2]
+        } else {
+            let middle = recent.len() / 2;
+            (recent[middle - 1] + recent[middle]) / 2
+        };
+        let age_ms = self
+            .last_at
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .map(|at| now.saturating_duration_since(at).as_millis() as u64)
+            .unwrap_or(u64::MAX);
         Some(RttStats {
             last_ms: last_us as f64 / 1000.0,
             min_ms: min_us as f64 / 1000.0,
             mean_ms: (sum_us as f64 / samples as f64) / 1000.0,
+            median_ms: median_us as f64 / 1000.0,
             samples,
+            age_ms,
         })
     }
 }
@@ -732,25 +788,64 @@ mod tests {
             .on_pong_at(first, t0 + Duration::from_millis(12))
             .expect("matching PONG records a sample");
         assert!((rtt - 12.0).abs() < 1e-6, "got {rtt}");
-        let stats = tracker.snapshot().expect("one sample");
+        let stats = tracker
+            .snapshot_at(t0 + Duration::from_millis(112))
+            .expect("one sample");
         assert_eq!(stats.samples, 1);
         assert!((stats.last_ms - 12.0).abs() < 1e-6);
         assert!((stats.min_ms - 12.0).abs() < 1e-6);
         assert!((stats.mean_ms - 12.0).abs() < 1e-6);
+        assert!((stats.median_ms - 12.0).abs() < 1e-6);
+        assert_eq!(stats.age_ms, 100);
+        assert!(stats.is_fresh());
 
         let second = tracker.begin_probe_at(t0 + Duration::from_millis(50));
         tracker.on_pong_at(second, t0 + Duration::from_millis(70));
-        let stats = tracker.snapshot().expect("two samples");
+        let stats = tracker
+            .snapshot_at(t0 + Duration::from_millis(100))
+            .expect("two samples");
         assert_eq!(stats.samples, 2);
         assert!((stats.last_ms - 20.0).abs() < 1e-6);
         assert!((stats.min_ms - 12.0).abs() < 1e-6);
         assert!((stats.mean_ms - 16.0).abs() < 1e-6);
+        assert!((stats.median_ms - 16.0).abs() < 1e-6);
+        assert_eq!(stats.age_ms, 30);
 
         // Unknown / duplicate / token-zero PONGs never change the statistics.
         assert_eq!(tracker.on_pong_at(999_999, t0), None);
         assert_eq!(tracker.on_pong_at(second, t0), None);
         assert_eq!(tracker.on_pong_at(0, t0), None);
         assert_eq!(tracker.snapshot().unwrap().samples, 2);
+    }
+
+    #[test]
+    fn rtt_median_ignores_an_outlier_and_age_reports_staleness() {
+        let tracker = RttTracker::new();
+        let t0 = std::time::Instant::now();
+        let values = [10u64, 11, 12, 13, 900];
+        for (index, value) in values.iter().enumerate() {
+            let sent = t0 + Duration::from_millis(index as u64 * 100);
+            let token = tracker.begin_probe_at(sent);
+            tracker.on_pong_at(token, sent + Duration::from_millis(*value));
+        }
+        // The newest sample is the 900 ms outlier; the median of the last five
+        // is 12 ms and is what the latency estimate must use.
+        let fresh = tracker
+            .snapshot_at(t0 + Duration::from_millis(1300))
+            .expect("five samples");
+        assert_eq!(fresh.samples, 5);
+        assert!((fresh.last_ms - 900.0).abs() < 1e-6);
+        assert!((fresh.median_ms - 12.0).abs() < 1e-6);
+        assert!((fresh.mean_ms - 189.2).abs() < 1e-6);
+        assert_eq!(fresh.age_ms, 0);
+        assert!(fresh.is_fresh());
+
+        let stale = tracker
+            .snapshot_at(t0 + Duration::from_millis(1300 + RTT_STALE_MS + 1))
+            .expect("stats remain available for display");
+        assert_eq!(stale.age_ms, RTT_STALE_MS + 1);
+        assert!(!stale.is_fresh());
+        assert_eq!(stale.samples, 5);
     }
 
     #[test]

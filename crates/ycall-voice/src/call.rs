@@ -813,7 +813,9 @@ fn callback_ms(frames: u32, sample_rate: u32) -> f32 {
 }
 
 /// Pure latency arithmetic. Returns `None` until both a remote speaker
-/// (jitter target) and an RTT sample exist.
+/// (jitter target) and a **fresh** RTT sample exist. The network term uses the
+/// median of the last five RTT samples; samples older than `RTT_STALE_MS` are
+/// rejected instead of reusing a stale value forever.
 #[allow(clippy::too_many_arguments)]
 fn estimate_latency(
     rtt: Option<&RttStats>,
@@ -826,12 +828,12 @@ fn estimate_latency(
     output_sample_rate: u32,
     output_resampler_delay_frames: u32,
 ) -> Option<LatencyEstimate> {
-    let rtt = rtt?;
+    let rtt = rtt.filter(|rtt| rtt.is_fresh())?;
     let jitter_target_ms = jitter_target_ms?;
     let capture_frame_ms = 20.0_f32;
     let capture_callback_ms = callback_ms(input_callback_frames_last, input_sample_rate);
     let capture_resample_ms = input_resampler_delay_frames as f32 / 48.0;
-    let network_one_way_ms = rtt.last_ms as f32 / 2.0;
+    let network_one_way_ms = rtt.median_ms as f32 / 2.0;
     let playback_ring_ms = ring_level_frames.max(0.0) * 20.0;
     let output_callback_ms = callback_ms(output_callback_frames_last, output_sample_rate);
     let output_resample_ms = output_resampler_delay_frames as f32 / 48.0;
@@ -1015,6 +1017,14 @@ impl CallShared {
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|tracker| tracker.snapshot()))
+    }
+
+    /// The RTT value used by latency/event lines: only a fresh sample's median
+    /// qualifies; stale samples show as missing.
+    fn rtt_report_ms(&self) -> Option<f64> {
+        self.rtt_snapshot()
+            .filter(|rtt| rtt.is_fresh())
+            .map(|rtt| rtt.median_ms)
     }
 
     fn stop_receiver(&self) -> watch::Receiver<bool> {
@@ -1451,7 +1461,7 @@ fn emit_jitter_event(shared: &CallShared, event: &JitterEvent) {
             shared.jitter_burst_events.fetch_add(1, Ordering::Relaxed);
         }
     }
-    let rtt_last_ms = shared.rtt_snapshot().map(|rtt| rtt.last_ms);
+    let rtt_last_ms = shared.rtt_report_ms();
     println!("{}", format_jitter_event(event, rtt_last_ms));
 }
 
@@ -1774,7 +1784,7 @@ where
                     .stream_errors_other
                     .store(audio_stats.stream_errors_other, Ordering::Relaxed);
                 let live_elapsed_ms = now.saturating_duration_since(live_since).as_millis() as u64;
-                let rtt_last_ms = shared.rtt_snapshot().map(|rtt| rtt.last_ms);
+                let rtt_last_ms = shared.rtt_report_ms();
 
                 // --- stream errors from the cpal error callbacks -----------
                 // Xrun / DeviceChanged are benign (5a real runs always show one
@@ -2461,10 +2471,12 @@ mod tests {
     #[test]
     fn latency_estimate_sums_the_six_terms_plus_resampler_delays() {
         let rtt = RttStats {
-            last_ms: 10.0,
+            last_ms: 20.0,
             min_ms: 8.0,
             mean_ms: 9.0,
+            median_ms: 10.0,
             samples: 3,
+            age_ms: 500,
         };
         let estimate =
             estimate_latency(Some(&rtt), Some(60), 3.0, 480, 48_000, 320, 480, 48_000, 0)
@@ -2479,9 +2491,13 @@ mod tests {
         assert_eq!(estimate.output_resample_ms, 0.0);
         let expected = 20.0 + 10.0 + 320.0 / 48.0 + 5.0 + 60.0 + 60.0 + 10.0;
         assert!((estimate.total_ms - expected).abs() < 1e-3);
-        // Half of the local RTT; the label in the call log says
-        // "本端到服务器 RTT/2".
-        assert!((estimate.network_one_way_ms - rtt.last_ms as f32 / 2.0).abs() < 1e-5);
+        // Half of the fresh median RTT (10 ms), not the 20 ms last sample; the
+        // label in the call log says "本端到服务器 RTT/2".
+        assert!((estimate.network_one_way_ms - rtt.median_ms as f32 / 2.0).abs() < 1e-5);
+        assert!(
+            (estimate.network_one_way_ms - rtt.last_ms as f32 / 2.0).abs() > 1.0,
+            "must not use last/2"
+        );
 
         // Missing remote audio (jitter target) or missing RTT -> no estimate.
         assert!(estimate_latency(None, Some(60), 3.0, 480, 48_000, 0, 480, 48_000, 0).is_none());
@@ -2494,7 +2510,9 @@ mod tests {
             last_ms: 0.4,
             min_ms: 0.4,
             mean_ms: 0.4,
+            median_ms: 0.4,
             samples: 1,
+            age_ms: 120,
         };
         // FakeAudio: callback frames/rates are all zero, ring is 0.
         let fake = estimate_latency(Some(&rtt), Some(60), 0.0, 0, 0, 0, 0, 0, 0).unwrap();
@@ -2511,6 +2529,36 @@ mod tests {
         // Sanity: a ring level of 2.9 frames is 58 ms, the observed steady state.
         let ring = estimate_latency(Some(&rtt), Some(60), 2.9, 0, 0, 0, 0, 0, 0).unwrap();
         assert!((ring.playback_ring_ms - 58.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn latency_estimate_uses_median_and_rejects_stale_rtt() {
+        let fresh = RttStats {
+            last_ms: 900.0,
+            min_ms: 8.0,
+            mean_ms: 190.0,
+            median_ms: 12.0,
+            samples: 5,
+            age_ms: 250,
+        };
+        let estimate = estimate_latency(Some(&fresh), Some(60), 3.0, 0, 0, 0, 0, 0, 0).unwrap();
+        assert!(
+            (estimate.network_one_way_ms - 6.0).abs() < 1e-5,
+            "network term must be median/2 (12/2=6), not last/2 (900/2=450)"
+        );
+        // Exactly at the staleness boundary is still fresh; one ms over is not.
+        let boundary = RttStats {
+            age_ms: 3000,
+            ..fresh
+        };
+        assert!(estimate_latency(Some(&boundary), Some(60), 3.0, 0, 0, 0, 0, 0, 0).is_some());
+        let stale = RttStats {
+            age_ms: 3001,
+            ..fresh
+        };
+        assert!(estimate_latency(Some(&stale), Some(60), 3.0, 0, 0, 0, 0, 0, 0).is_none());
+        assert!(!stale.is_fresh());
+        assert!(fresh.is_fresh());
     }
 
     #[test]

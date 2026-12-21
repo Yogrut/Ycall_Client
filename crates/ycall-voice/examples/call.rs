@@ -769,9 +769,19 @@ fn print_stats(
 #[cfg(windows)]
 fn print_latency(current: &ycall_voice::CallStats) {
     let rtt = match &current.rtt {
+        Some(rtt) if rtt.is_fresh() => format!(
+            "{:.1} ms（中位，last {:.1} / min {:.1} / n={} / age {:.1} s）",
+            rtt.median_ms,
+            rtt.last_ms,
+            rtt.min_ms,
+            rtt.samples,
+            rtt.age_ms as f64 / 1000.0
+        ),
         Some(rtt) => format!(
-            "{:.1} ms（min {:.1} / 平均 {:.1} / n={}）",
-            rtt.last_ms, rtt.min_ms, rtt.mean_ms, rtt.samples
+            "—（过期 {:.1} s；last {:.1} / n={}）",
+            rtt.age_ms as f64 / 1000.0,
+            rtt.last_ms,
+            rtt.samples
         ),
         None => "—".to_owned(),
     };
@@ -789,7 +799,16 @@ fn print_latency(current: &ycall_voice::CallStats) {
             lat.output_resample_ms,
             rtt,
         ),
-        None => println!("延迟估算: 端到端 —（尚无远端音频或 RTT 样本）| RTT {}", rtt),
+        None => {
+            let why = match &current.rtt {
+                Some(rtt) if !rtt.is_fresh() => format!(
+                    "RTT 样本过期 {:.1} s，不用于估算",
+                    rtt.age_ms as f64 / 1000.0
+                ),
+                _ => "尚无远端音频或 RTT 样本".to_owned(),
+            };
+            println!("延迟估算: 端到端 —（{}）| RTT {}", why, rtt)
+        }
     }
 }
 
