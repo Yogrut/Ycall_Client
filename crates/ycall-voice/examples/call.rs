@@ -928,8 +928,24 @@ fn print_stats(
     } else {
         String::new()
     };
+    let rtt_summary = match &current.rtt {
+        Some(rtt) if rtt.is_fresh() => format!(
+            "RTT 中位 {:.1} ms（age {:.1} s，last {:.1} ms，n={}，fresh）",
+            rtt.median_ms,
+            rtt.age_ms as f64 / 1000.0,
+            rtt.last_ms,
+            rtt.samples
+        ),
+        Some(rtt) => format!(
+            "RTT —（样本过期 {:.1} s，last {:.1} ms，n={}，stale）",
+            rtt.age_ms as f64 / 1000.0,
+            rtt.last_ms,
+            rtt.samples
+        ),
+        None => "RTT —（无样本）".to_owned(),
+    };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{}",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{} | {} | 追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（{} 帧）",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -972,6 +988,11 @@ fn print_stats(
         current.ptt_released_frames,
         current.pre_roll_flushed_frames,
         dump_suffix,
+        rtt_summary,
+        current.mixer_totals.catchup_activations,
+        current.mixer_totals.catchup_dropped_frames,
+        current.mixer_totals.catchup_emergency_events,
+        current.mixer_totals.catchup_emergency_dropped_frames,
     );
 }
 
