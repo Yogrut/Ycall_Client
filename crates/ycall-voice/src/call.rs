@@ -2288,7 +2288,13 @@ mod tests {
         let (frame_tx, frame_rx) = sync_channel(128);
         let (slot_tx, slot_rx) = sync_channel(8);
         slot_tx.send(vec![1]).unwrap();
-        let mut pump = PlaybackPump::new(MixerConfig::default(), frame_rx, slot_rx);
+        // This test asserts the legacy EWMA adaptive-target response; N6's
+        // histogram target is covered by the jitter/replay tests.
+        let legacy_mixer = || MixerConfig {
+            jitter: crate::jitter::legacy_ewma_config(),
+            ..MixerConfig::default()
+        };
+        let mut pump = PlaybackPump::new(legacy_mixer(), frame_rx, slot_rx);
         let base = Instant::now();
 
         // Regular 20 ms arrival spacing for consecutive sequence numbers.
@@ -2314,7 +2320,7 @@ mod tests {
         let (frame_tx, frame_rx) = sync_channel(128);
         let (slot_tx, slot_rx) = sync_channel(8);
         slot_tx.send(vec![1]).unwrap();
-        let mut pump = PlaybackPump::new(MixerConfig::default(), frame_rx, slot_rx);
+        let mut pump = PlaybackPump::new(legacy_mixer(), frame_rx, slot_rx);
         for seq in 0..30u16 {
             let arrival = base + Duration::from_millis(40 * u64::from(seq));
             frame_tx.send((frame(1, seq), arrival)).unwrap();
@@ -2449,7 +2455,21 @@ mod tests {
         assert_eq!(config.mixer.jitter.min_delay_ms, 60);
         assert_eq!(config.mixer.jitter.adaptive_factor, 2.0);
         assert_eq!(config.mixer.jitter.jitter_smoothing, 16.0);
-        assert_eq!(config.mixer.jitter.max_delay_ms, 200);
+        // N6 is the approved default; catch-up remains off until --catchup.
+        assert_eq!(config.mixer.jitter.max_delay_ms, 120);
+        assert_eq!(
+            config.mixer.jitter.target_mode,
+            crate::jitter::TargetMode::Histogram
+        );
+        assert_eq!(config.mixer.jitter.histogram_quantile, 0.95);
+        assert_eq!(config.mixer.jitter.histogram_slow_forgetting, 0.999);
+        assert_eq!(config.mixer.jitter.histogram_fast_forgetting, 0.99);
+        assert_eq!(config.mixer.jitter.histogram_min_packets, 100);
+        assert_eq!(config.mixer.jitter.warmup_packets, 4);
+        assert_eq!(config.mixer.jitter.warmup_jump_frames, 5);
+        assert_eq!(config.mixer.jitter.end_grace_ms, 60);
+        assert!(!config.mixer.jitter.catchup.enabled);
+        assert!(config.mixer.jitter.catchup.emergency_enabled);
     }
 
     #[test]

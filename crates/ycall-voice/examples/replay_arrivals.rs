@@ -27,17 +27,22 @@ struct Args {
     phases_ms: Vec<u16>,
     verbose: bool,
     help: bool,
+    catchup: bool,
+    catchup_headroom_ms: Option<u32>,
 }
 
 fn print_help() {
     println!(
-        "用法: replay_arrivals --trace FILE.arrivals.csv [--preset G0|G2|G3|G4|G5|N0|N2|N3|N4|N5|N6|all]...\n\
+        "用法: replay_arrivals --trace FILE.arrivals.csv [--preset G0|G2|G3|G4|G5|N0|N2|N3|N4|N5|N6|C600|C800|all]...\n\
         \x20      [--config \"target=hist,quantile=0.97,warmup=4,end_grace=60\"]...\n\
          \x20      [--slot N] [--tail-ms 2000] [--phases 0,5,10,15] [--verbose]\n\
+         \x20      [--catchup] [--catchup-headroom-ms 300]\n\
          \n\
          把同一份 arrival trace 喂给不同 JitterConfig 的 JitterBuffer（虚拟时钟、无网络）。\n\
-        默认只跑 G0；--preset all 跑 G0/G2/G3/G4/G5/N0/N2/N3/N4/N5/N6\n\
-        （N5 = a1/b1 调参候选：q=0.95、max=120；N6 = N5 + slow=0.999；均未改默认）。\n\
+        默认只跑 N6；--preset all 跑 G0/G2/G3/G4/G5/N0/N2/N3/N4/N5/N6/C600/C800。\n\
+         N6 = 默认（q=0.95/max=120/slow=0.999）；C600/C800 = N6 + --catchup，\n\
+        软上限分别 600 ms（headroom 100）/ 800 ms（headroom 300）。\n\
+        --catchup 给所有 entry 打开 4a 追赶；--catchup-headroom-ms 覆盖软上限 headroom。\n\
          G1 是播放环水位组，不改 JitterConfig，不能用本工具判定（见计划）。"
     );
 }
@@ -52,6 +57,8 @@ fn parse_args() -> Result<Args, String> {
         phases_ms: ReplayOptions::default().phases_ms,
         verbose: false,
         help: false,
+        catchup: false,
+        catchup_headroom_ms: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
@@ -103,6 +110,15 @@ fn parse_args() -> Result<Args, String> {
                 args.phases_ms = phases;
             }
             "--verbose" => args.verbose = true,
+            "--catchup" => args.catchup = true,
+            "--catchup-headroom-ms" => {
+                let value = next(&mut index, "--catchup-headroom-ms")?;
+                args.catchup_headroom_ms = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("--catchup-headroom-ms 需要整数：{value}"))?,
+                );
+            }
             "--help" | "-h" => args.help = true,
             other => return Err(format!("未知参数：{other}")),
         }
@@ -136,7 +152,7 @@ fn run() -> Result<(), String> {
     let presets = replay_presets();
     let mut entries: Vec<(String, JitterConfig)> = Vec::new();
     if args.presets.is_empty() && args.configs.is_empty() {
-        entries.push(("G0".to_string(), JitterConfig::default()));
+        entries.push(("N6".to_string(), JitterConfig::default()));
     }
     for wanted in &args.presets {
         if wanted.eq_ignore_ascii_case("all") {
@@ -157,6 +173,15 @@ fn run() -> Result<(), String> {
     for (index, spec) in args.configs.iter().enumerate() {
         entries.push((format!("C{}", index + 1), parse_config_spec(spec)?));
     }
+    if args.catchup || args.catchup_headroom_ms.is_some() {
+        for (_, config) in &mut entries {
+            config.catchup.enabled = true;
+            if let Some(headroom) = args.catchup_headroom_ms {
+                config.catchup.overflow_headroom_ms = headroom;
+            }
+            config.validate()?;
+        }
+    }
 
     let options = ReplayOptions {
         phases_ms: args.phases_ms.clone(),
@@ -170,14 +195,14 @@ fn run() -> Result<(), String> {
         options.tail_ms
     );
     println!(
-        "{:<7} {:<52} slot | target p50 / p95 / max ms | mean / worst | late | PLC mid/tail | FEC / resync | played / overflow / decode_err | warm-up skip / late / >100 / flag | fallback max/med ms (spikes, unres)",
+        "{:<7} {:<64} slot | target p50 / p95 / max ms | mean / worst | late | PLC mid/tail | FEC / resync | played / overflow / decode_err | catchup act/drop/em/emdrop | warm-up skip / late / >100 / flag | fallback max/med ms (spikes, unres) | >target+100ms / backlog max ms",
         "config", "jitter settings"
     );
     for (name, config) in &entries {
         let summaries = replay_trace(&trace, config, &options)?;
         for summary in &summaries {
             println!(
-                "{:<7} {:<52} {:>4} | {:>4} / {:>4} / {:>4} | {:>5.1} / {:>4} | {:>5} | {:>4}/{:>4} | {:>3} / {:>5} | {:>5} / {:>5} / {:>4} | {:>4} / {:>4} / {:>4} / {:>4} | {:>4}/{:<4} ({}, {})",
+                "{:<7} {:<64} {:>4} | {:>4} / {:>4} / {:>4} | {:>5.1} / {:>4} | {:>5} | {:>4}/{:>4} | {:>3} / {:>5} | {:>5} / {:>5} / {:>4} | {:>4}/{:>5}/{:>3}/{:>4} | {:>4} / {:>4} / {:>4} / {:>4} | {:>4}/{:<4} ({}, {}) | {:>7}/{:<7}",
                 name,
                 describe_config(config),
                 summary.slot,
@@ -194,6 +219,10 @@ fn run() -> Result<(), String> {
                 summary.worst.played,
                 summary.worst.overflow,
                 summary.worst.decode_errors,
+                summary.worst.catchup_activations,
+                summary.worst.catchup_dropped_frames,
+                summary.worst.catchup_emergency_events,
+                summary.worst.catchup_emergency_dropped_frames,
                 summary.worst.warmup_skipped,
                 summary.worst.warmup_late,
                 summary.worst.warmup_delay_over_100ms,
@@ -201,12 +230,14 @@ fn run() -> Result<(), String> {
                 summary.spike_fallback_max_ms,
                 summary.spike_fallback_median_ms,
                 summary.spike_count,
-                summary.spike_unresolved
+                summary.spike_unresolved,
+                summary.over_target_plus_100_ms,
+                summary.max_backlog_ms
             );
             if args.verbose {
                 for phase in &summary.phases {
                     println!(
-                        "        phase {:>2} ms: target {} / {} / {} ms (mean {:.1} / worst {}) | late {} / PLC mid {} tail {} / FEC {} / resync {} | played {} / overflow {} / decode_err {} | warm-up skip {} late {} >100 {} flag {} | fallback max {} med {} (spikes {}, unresolved {} max {} ms) | silence {} / dup {} / segments {}",
+                        "        phase {:>2} ms: target {} / {} / {} ms (mean {:.1} / worst {}) | late {} / PLC mid {} tail {} / FEC {} / resync {} | played {} / overflow {} / decode_err {} | catchup act {} drop {} em {} emdrop {} | warm-up skip {} late {} >100 {} flag {} | fallback max {} med {} (spikes {}, unresolved {} max {} ms) | over100 {} ms / backlog max {} ms (unres {}) | silence {} / dup {} / segments {}",
                         phase.phase_ms,
                         phase.target_ms_p50,
                         phase.target_ms_p95,
@@ -221,6 +252,10 @@ fn run() -> Result<(), String> {
                         phase.counts.played,
                         phase.counts.overflow,
                         phase.counts.decode_errors,
+                        phase.counts.catchup_activations,
+                        phase.counts.catchup_dropped_frames,
+                        phase.counts.catchup_emergency_events,
+                        phase.counts.catchup_emergency_dropped_frames,
                         phase.counts.warmup_skipped,
                         phase.counts.warmup_late,
                         phase.counts.warmup_delay_over_100ms,
@@ -230,6 +265,9 @@ fn run() -> Result<(), String> {
                         phase.spike_count,
                         phase.spike_unresolved,
                         phase.spike_unresolved_max_ms,
+                        phase.over_target_plus_100_ms,
+                        phase.max_backlog_ms,
+                        phase.backlog_unresolved,
                         phase.counts.silence_ticks,
                         phase.counts.duplicates,
                         phase.counts.new_segments

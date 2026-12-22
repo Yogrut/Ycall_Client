@@ -288,3 +288,15 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 - 现有 8 项 ignored call 测试 + codec/transport 不回归；fmt/clippy/test 通过。
 
 **2a 真机 smoke（2026-12-19，本机回环）**：B 用 `--jitter-base-ms 40 --jitter-min-ms 40 --jitter-adaptive 1.5 --playback-target-frames 2 --dump-arrivals trace.arrivals.csv`，A 默认；B 日志显示 `调优参数 ...（试验覆盖）`、抖动目标 40→60 ms、水位 `1.90（min 0.90 / max 2.90）`、`underrun 0`、`arrivals 500 行（丢 0）`，`延迟估算` 约 125–145 ms（A 默认约 185 ms）。用该 trace 跑 `replay_arrivals --preset all`：500 行、真实 payload 全部解码成功、`played 500 / late 0 / PLC 0 / FEC 0 / resync 0 / decode_err 0`，target p50 分别为 G0 80 / G2 60 / G3 80 / G4 60 / G5 40 ms——证明采集→重放链路可用；EasyTier/负载对比在 2b。
+
+## 语音通话 5e：N6 默认 + 4a 追赶（低能量丢帧）
+
+> 以上 5d-2a 等章节描述的是当时行为；5e 起以下默认生效。
+
+- **默认 `JitterConfig`（N6）**：直方图目标 `q=0.95`、`slow=0.999`、`fast=0.99`、`min_packets=100`、`base/min/max=60/60/120`；seq 跳变 ≥5 帧开启 warm-up（前 4 包不进抖动估计）；`end_grace_ms=60`；`max_buffer_ms=500`；**catch-up 默认关闭**（`catchup.enabled=false`）。旧基线 `G0`（EWMA、max 200、无 warm-up/end-grace）与 `N0`–`N6`、`C600`、`C800` 仍作为 replay presets 保留。
+- **4a 追赶（仅 `--catchup` / `catchup=on` / `C600`/`C800` 启用）**：`excess_ms = buffered_ms − target_delay_ms`；`trigger=80 ms`（4 帧，1 tick 确认）→ `Active`，`stop=40 ms`（2 帧）→ `Cooldown 200 ms`。`Active` 时，若当前帧为 `Frame` 且 RMS < **−40 dBFS**、下一帧已缓冲且**已 due**，则丢弃当前帧并在同一 tick 播下一帧（消费 2 帧、输出 1 帧）；不提前播放、不改 due 调度、不做时间伸缩（4b 才做 WSOLA）；`played` 只计实际输出帧，`catchup_dropped_frames` 单列。
+- **软上限**：启用 catch-up 时 buffer 有效上限 = `max_buffer_ms + overflow_headroom_ms`（默认 headroom 300 → 800 ms/40 帧；`C600`=100→600 ms/30 帧）；仅超过软上限才按旧逻辑丢最老包并计 `overflow_dropped`。
+- **紧急兜底（默认开）**：`excess_ms > 240` 且持续 >1 s 期间无低能量丢帧 → 丢最老包直到 `buffered ≤ target + stop`（目标+40 ms），不是一次清空；开关 `catchup.emergency_enabled`（CLI `--catchup-emergency` / `--no-catchup-emergency`，replay `emergency=off`）；计数 `catchup_emergency_events` / `catchup_emergency_dropped_frames`。
+- **`call` CLI**：`--catchup` 才启用；`--catchup-headroom-ms`、`--catchup-trigger-ms`、`--catchup-stop-ms`、`--catchup-cooldown-ms`、`--catchup-low-dbfs`、`--catchup-emergency*`、`--no-catchup`；结束汇总打印 追赶激活 / 低能量丢帧 / 兜底次数与丢帧数。关闭时与 N6 逐字段一致。
+- **`replay_arrivals`**：新增 `C600`/`C800` presets（N6+catch-up）与 `--catchup`、`--catchup-headroom-ms`；`--config` 增加 `catchup/headroom/trigger/stop/confirm/cooldown/low_dbfs/emergency/emergency_excess/emergency_hold`。表格新增 catch-up 计数列，以及两列缓冲指标：`>target+100ms`（缓冲超过 target+100 ms 的累计时长）、`backlog max`（一次积压从首次 `buffered>target` 到回到 ≤target 的最长时长；`--verbose` 另列未回落数）。`N6` 为默认 preset，`G0` 仍可复现旧基线。
+- 仍不提交真实语音 trace（`*.arrivals.csv` 已 gitignore）；日志/文档不写服务器地址或管理员码。

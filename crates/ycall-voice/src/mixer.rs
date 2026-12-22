@@ -64,6 +64,10 @@ pub struct MixerTotals {
     pub warmup_flagged: u64,
     pub speech_ends: u64,
     pub end_grace_resumes: u64,
+    pub catchup_activations: u64,
+    pub catchup_dropped_frames: u64,
+    pub catchup_emergency_events: u64,
+    pub catchup_emergency_dropped_frames: u64,
 }
 
 impl MixerTotals {
@@ -87,6 +91,10 @@ impl MixerTotals {
         self.warmup_flagged += stats.warmup_flagged;
         self.speech_ends += stats.speech_ends;
         self.end_grace_resumes += stats.end_grace_resumes;
+        self.catchup_activations += stats.catchup_activations;
+        self.catchup_dropped_frames += stats.catchup_dropped_frames;
+        self.catchup_emergency_events += stats.catchup_emergency_events;
+        self.catchup_emergency_dropped_frames += stats.catchup_emergency_dropped_frames;
     }
 }
 

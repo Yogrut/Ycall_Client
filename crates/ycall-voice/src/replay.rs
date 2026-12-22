@@ -18,7 +18,10 @@
 //! reported counts are the worst value over those phases.
 
 use crate::codec::VoiceDecoder;
-use crate::jitter::{FRAME_MS, JitterBuffer, JitterConfig, JitterPacket, TargetMode};
+use crate::jitter::{
+    CatchupConfig, FRAME_MS, JitterBuffer, JitterConfig, JitterPacket, TargetMode,
+    legacy_ewma_config,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -209,6 +212,11 @@ pub struct ReplayCounts {
     pub warmup_flagged: u64,
     pub speech_ends: u64,
     pub end_grace_resumes: u64,
+    /// 4a catch-up counters.
+    pub catchup_activations: u64,
+    pub catchup_dropped_frames: u64,
+    pub catchup_emergency_events: u64,
+    pub catchup_emergency_dropped_frames: u64,
 }
 
 impl ReplayCounts {
@@ -233,6 +241,16 @@ impl ReplayCounts {
         self.warmup_flagged = self.warmup_flagged.max(other.warmup_flagged);
         self.speech_ends = self.speech_ends.max(other.speech_ends);
         self.end_grace_resumes = self.end_grace_resumes.max(other.end_grace_resumes);
+        self.catchup_activations = self.catchup_activations.max(other.catchup_activations);
+        self.catchup_dropped_frames = self
+            .catchup_dropped_frames
+            .max(other.catchup_dropped_frames);
+        self.catchup_emergency_events = self
+            .catchup_emergency_events
+            .max(other.catchup_emergency_events);
+        self.catchup_emergency_dropped_frames = self
+            .catchup_emergency_dropped_frames
+            .max(other.catchup_emergency_dropped_frames);
     }
 }
 
@@ -252,6 +270,13 @@ pub struct ReplayPhaseSummary {
     /// Time from the target peak of a spike episode back to `baseline + 20 ms`.
     pub spike_fallback_max_ms: u32,
     pub spike_fallback_median_ms: u32,
+    /// Cumulative time with `buffered_ms > target_ms + 100`.
+    pub over_target_plus_100_ms: u64,
+    /// Longest single backlog episode: first tick with buffered > target until
+    /// the first later tick with buffered <= target.
+    pub max_backlog_ms: u64,
+    /// Backlog episodes still open when the replay ended.
+    pub backlog_unresolved: u32,
     pub counts: ReplayCounts,
 }
 
@@ -276,6 +301,9 @@ pub struct ReplaySummary {
     pub spike_unresolved_max_ms: u32,
     pub spike_fallback_max_ms: u32,
     pub spike_fallback_median_ms: u32,
+    pub over_target_plus_100_ms: u64,
+    pub max_backlog_ms: u64,
+    pub backlog_unresolved: u32,
     pub worst: ReplayCounts,
 }
 
@@ -365,6 +393,9 @@ struct RawPhase {
     phase_ms: u16,
     targets: Vec<u32>,
     timeline: Vec<(u64, u32)>,
+    over_target_plus_100_ms: u64,
+    max_backlog_ms: u64,
+    backlog_unresolved: u32,
     counts: ReplayCounts,
 }
 
@@ -390,9 +421,14 @@ fn replay_slot(
         let mut next = 0usize;
         let mut targets: Vec<u32> = Vec::new();
         let mut timeline: Vec<(u64, u32)> = Vec::new();
+        let mut over_target_plus_100_ms = 0u64;
+        let mut max_backlog_ms = 0u64;
+        let mut backlog_unresolved = 0u32;
+        let mut backlog_start_us: Option<u64> = None;
         // Phases are milliseconds; arrivals and the tick step are microseconds.
         let tick_step_us = u64::from(FRAME_MS) * 1000;
         let mut t_us = u64::from(phase_ms) * 1000;
+        let mut last_tick_us = t_us;
         // `arrival_us` is microseconds; `tail_ms` is milliseconds.
         let end_us = last_arrival.saturating_add(options.tail_ms.saturating_mul(1000));
         while t_us <= end_us {
@@ -411,6 +447,22 @@ fn replay_slot(
             }
             let _ = jitter.tick(base + Duration::from_micros(t_us), &mut decoder);
             let target_now = jitter.target_delay_ms();
+            let buffered_now = jitter.buffered_packets();
+            if t_us >= first_arrival {
+                let buffered_ms = buffered_now as u64 * u64::from(FRAME_MS);
+                let target_ms = u64::from(target_now);
+                if buffered_ms > target_ms + 100 {
+                    over_target_plus_100_ms += u64::from(FRAME_MS);
+                }
+                if buffered_ms > target_ms {
+                    if backlog_start_us.is_none() {
+                        backlog_start_us = Some(t_us);
+                    }
+                } else if let Some(start) = backlog_start_us.take() {
+                    max_backlog_ms = max_backlog_ms.max(t_us.saturating_sub(start) / 1000);
+                }
+            }
+            last_tick_us = t_us;
             if t_us >= first_arrival && t_us <= last_arrival {
                 targets.push(target_now);
             }
@@ -423,6 +475,10 @@ fn replay_slot(
                 break;
             }
             t_us = t_us.saturating_add(tick_step_us);
+        }
+        if let Some(start) = backlog_start_us {
+            backlog_unresolved += 1;
+            max_backlog_ms = max_backlog_ms.max(last_tick_us.saturating_sub(start) / 1000);
         }
         let stats = jitter.stats();
         let counts = ReplayCounts {
@@ -444,6 +500,10 @@ fn replay_slot(
             warmup_flagged: stats.warmup_flagged,
             speech_ends: stats.speech_ends,
             end_grace_resumes: stats.end_grace_resumes,
+            catchup_activations: stats.catchup_activations,
+            catchup_dropped_frames: stats.catchup_dropped_frames,
+            catchup_emergency_events: stats.catchup_emergency_events,
+            catchup_emergency_dropped_frames: stats.catchup_emergency_dropped_frames,
         };
         worst.max_with(&counts);
         all_target_sum += targets.iter().map(|&value| u64::from(value)).sum::<u64>();
@@ -452,6 +512,9 @@ fn replay_slot(
             phase_ms,
             targets,
             timeline,
+            over_target_plus_100_ms,
+            max_backlog_ms,
+            backlog_unresolved,
             counts,
         });
     }
@@ -463,6 +526,9 @@ fn replay_slot(
     let mut summary_unresolved = 0u32;
     let mut summary_unresolved_max = 0u32;
     let mut summary_fallback_max = 0u32;
+    let mut summary_over_target_100 = 0u64;
+    let mut summary_max_backlog = 0u64;
+    let mut summary_backlog_unresolved = 0u32;
     for raw in raw_phases {
         let mut sorted = raw.targets.clone();
         sorted.sort_unstable();
@@ -484,6 +550,9 @@ fn replay_slot(
         summary_unresolved = summary_unresolved.max(spikes.unresolved);
         summary_unresolved_max = summary_unresolved_max.max(spikes.unresolved_max_ms);
         summary_fallback_max = summary_fallback_max.max(spikes.fallback_max_ms);
+        summary_over_target_100 = summary_over_target_100.max(raw.over_target_plus_100_ms);
+        summary_max_backlog = summary_max_backlog.max(raw.max_backlog_ms);
+        summary_backlog_unresolved = summary_backlog_unresolved.max(raw.backlog_unresolved);
         phase_summaries.push(ReplayPhaseSummary {
             phase_ms: raw.phase_ms,
             target_ms_p50: percentile(&sorted, 0.50),
@@ -496,6 +565,9 @@ fn replay_slot(
             spike_unresolved_max_ms: spikes.unresolved_max_ms,
             spike_fallback_max_ms: spikes.fallback_max_ms,
             spike_fallback_median_ms: spikes.fallback_median_ms,
+            over_target_plus_100_ms: raw.over_target_plus_100_ms,
+            max_backlog_ms: raw.max_backlog_ms,
+            backlog_unresolved: raw.backlog_unresolved,
             counts: raw.counts,
         });
     }
@@ -525,6 +597,9 @@ fn replay_slot(
         spike_unresolved_max_ms: summary_unresolved_max,
         spike_fallback_max_ms: summary_fallback_max,
         spike_fallback_median_ms: median_from_sorted(&pooled_fallbacks),
+        over_target_plus_100_ms: summary_over_target_100,
+        max_backlog_ms: summary_max_backlog,
+        backlog_unresolved: summary_backlog_unresolved,
         worst,
     }
 }
@@ -564,38 +639,49 @@ pub fn replay_trace(
 /// Replay presets used by the experiment plan (ring-only groups are not
 /// jitter presets; they have no JitterConfig change).
 pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
-    let base = JitterConfig::default();
-    let n0 = JitterConfig {
-        target_mode: TargetMode::Histogram,
-        warmup_packets: 4,
-        warmup_jump_frames: 5,
-        end_grace_ms: 60,
-        histogram_quantile: 0.97,
-        histogram_slow_forgetting: 0.9993,
-        histogram_fast_forgetting: 0.99,
-        histogram_min_packets: 100,
-        ..base.clone()
-    };
+    let g0 = legacy_ewma_config();
+    let n6 = JitterConfig::default();
     let n5 = JitterConfig {
-        histogram_quantile: 0.95,
-        max_delay_ms: 120,
-        ..n0.clone()
+        histogram_slow_forgetting: 0.9993,
+        ..n6.clone()
+    };
+    let n0 = JitterConfig {
+        histogram_quantile: 0.97,
+        max_delay_ms: 200,
+        histogram_slow_forgetting: 0.9993,
+        ..n6.clone()
+    };
+    let c600 = JitterConfig {
+        catchup: CatchupConfig {
+            enabled: true,
+            overflow_headroom_ms: 100,
+            ..CatchupConfig::default()
+        },
+        ..n6.clone()
+    };
+    let c800 = JitterConfig {
+        catchup: CatchupConfig {
+            enabled: true,
+            overflow_headroom_ms: 300,
+            ..CatchupConfig::default()
+        },
+        ..n6.clone()
     };
     vec![
-        ("G0", base.clone()),
+        ("G0", g0.clone()),
         (
             "G2",
             JitterConfig {
                 base_delay_ms: 40,
                 min_delay_ms: 40,
-                ..base.clone()
+                ..g0.clone()
             },
         ),
         (
             "G3",
             JitterConfig {
                 adaptive_factor: 1.5,
-                ..base.clone()
+                ..g0.clone()
             },
         ),
         (
@@ -604,7 +690,7 @@ pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
                 base_delay_ms: 40,
                 min_delay_ms: 40,
                 adaptive_factor: 1.5,
-                ..base.clone()
+                ..g0.clone()
             },
         ),
         (
@@ -613,7 +699,7 @@ pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
                 base_delay_ms: 40,
                 min_delay_ms: 40,
                 adaptive_factor: 1.0,
-                ..base.clone()
+                ..g0
             },
         ),
         ("N0", n0.clone()),
@@ -639,25 +725,28 @@ pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
                 ..n0
             },
         ),
-        // Tuning candidate from a1/b1 only (EasyTier a-bob used only to
-        // validate afterwards): q=0.95 + max_delay=120. N0 stays the approved
-        // q=0.97/max=200 definition until review.
+        // N5 was the a1/b1 tuning candidate (q=0.95, max=120, slow=0.9993).
         ("N5", n5.clone()),
-        // N6 candidate: N5 with a shorter slow-histogram memory (0.999 instead
-        // of 0.9993). Tuned on a1/b1 only; EasyTier is validation only.
-        (
-            "N6",
-            JitterConfig {
-                histogram_slow_forgetting: 0.999,
-                ..n5
-            },
-        ),
+        // N6 is now the approved default: q=0.95, max=120, slow=0.999.
+        ("N6", n6),
+        // 4a catch-up soft-cap sweep: C600 = 600 ms (100 ms headroom),
+        // C800 = 800 ms (300 ms headroom); everything else is N6.
+        ("C600", c600),
+        ("C800", c800),
     ]
 }
 
 /// Parse a compact config override such as
 /// `base=40,min=40,factor=1.5,smoothing=16,max=200` on top of the defaults.
 /// Every value is validated (see [`JitterConfig::validate`]).
+fn parse_switch(key: &str, value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("--config {key} 需为 on/off（得到 `{value}`）")),
+    }
+}
+
 pub fn parse_config_spec(spec: &str) -> Result<JitterConfig, String> {
     let mut config = JitterConfig::default();
     for item in spec.split(',') {
@@ -739,9 +828,51 @@ pub fn parse_config_spec(spec: &str) -> Result<JitterConfig, String> {
                     .parse()
                     .map_err(|_| format!("--config end_grace 不是整数：`{value}`"))?
             }
+            "catchup" => config.catchup.enabled = parse_switch("catchup", value)?,
+            "headroom" | "headroom_ms" | "catchup_headroom_ms" => {
+                config.catchup.overflow_headroom_ms = value
+                    .parse()
+                    .map_err(|_| format!("--config headroom 不是整数：`{value}`"))?
+            }
+            "trigger" | "trigger_ms" | "catchup_trigger_ms" => {
+                config.catchup.trigger_excess_ms = value
+                    .parse()
+                    .map_err(|_| format!("--config trigger 不是整数：`{value}`"))?
+            }
+            "stop" | "stop_ms" | "catchup_stop_ms" => {
+                config.catchup.stop_excess_ms = value
+                    .parse()
+                    .map_err(|_| format!("--config stop 不是整数：`{value}`"))?
+            }
+            "confirm" | "confirm_ticks" => {
+                config.catchup.confirm_ticks = value
+                    .parse()
+                    .map_err(|_| format!("--config confirm 不是整数：`{value}`"))?
+            }
+            "cooldown" | "cooldown_ms" => {
+                config.catchup.cooldown_ms = value
+                    .parse()
+                    .map_err(|_| format!("--config cooldown 不是整数：`{value}`"))?
+            }
+            "low_dbfs" | "low_energy_dbfs" => {
+                config.catchup.low_energy_dbfs = value
+                    .parse()
+                    .map_err(|_| format!("--config low_dbfs 不是数字：`{value}`"))?
+            }
+            "emergency" => config.catchup.emergency_enabled = parse_switch("emergency", value)?,
+            "emergency_excess" | "emergency_excess_ms" => {
+                config.catchup.emergency_excess_ms = value
+                    .parse()
+                    .map_err(|_| format!("--config emergency_excess 不是整数：`{value}`"))?
+            }
+            "emergency_hold" | "emergency_hold_ms" => {
+                config.catchup.emergency_hold_ms = value
+                    .parse()
+                    .map_err(|_| format!("--config emergency_hold 不是整数：`{value}`"))?
+            }
             other => {
                 return Err(format!(
-                    "--config 未知键 `{other}`（可用 base/min/max/factor/smoothing/target/quantile/slow/fast/min_packets/warmup/jump/end_grace）"
+                    "--config 未知键 `{other}`（可用 base/min/max/factor/smoothing/target/quantile/slow/fast/min_packets/warmup/jump/end_grace/catchup/headroom/trigger/stop/confirm/cooldown/low_dbfs/emergency/emergency_excess/emergency_hold）"
                 ));
             }
         }
@@ -773,19 +904,36 @@ pub fn describe_config(config: &JitterConfig) -> String {
             }
             label
         }
-        TargetMode::Histogram => format!(
-            "hist q={} slow={} fast={} minpk={} base={} min={} max={} warmup={}/jump={} end_grace={}",
-            config.histogram_quantile,
-            config.histogram_slow_forgetting,
-            config.histogram_fast_forgetting,
-            config.histogram_min_packets,
-            config.base_delay_ms,
-            config.min_delay_ms,
-            config.max_delay_ms,
-            config.warmup_packets,
-            config.warmup_jump_frames,
-            config.end_grace_ms
-        ),
+        TargetMode::Histogram => {
+            let mut label = format!(
+                "hist q={} slow={} fast={} minpk={} base={} min={} max={} warmup={}/jump={} end_grace={}",
+                config.histogram_quantile,
+                config.histogram_slow_forgetting,
+                config.histogram_fast_forgetting,
+                config.histogram_min_packets,
+                config.base_delay_ms,
+                config.min_delay_ms,
+                config.max_delay_ms,
+                config.warmup_packets,
+                config.warmup_jump_frames,
+                config.end_grace_ms
+            );
+            if config.catchup.enabled {
+                let c = &config.catchup;
+                label.push_str(&format!(
+                    " catchup trig={}/stop={}/cd={}/low={:.0}dB/headroom={}/em={}({}/{})",
+                    c.trigger_excess_ms,
+                    c.stop_excess_ms,
+                    c.cooldown_ms,
+                    c.low_energy_dbfs,
+                    c.overflow_headroom_ms,
+                    if c.emergency_enabled { "on" } else { "off" },
+                    c.emergency_excess_ms,
+                    c.emergency_hold_ms
+                ));
+            }
+            label
+        }
     }
 }
 
@@ -935,13 +1083,14 @@ mod tests {
             tail_ms: 600,
             ..ReplayOptions::default()
         };
-        let default = replay_trace(&trace, &JitterConfig::default(), &options).unwrap();
+        let legacy = legacy_ewma_config();
+        let default = replay_trace(&trace, &legacy, &options).unwrap();
         let low = replay_trace(
             &trace,
             &JitterConfig {
                 base_delay_ms: 40,
                 min_delay_ms: 40,
-                ..JitterConfig::default()
+                ..legacy
             },
             &options,
         )
@@ -962,7 +1111,8 @@ mod tests {
 
     #[test]
     fn config_specs_and_presets_validate() {
-        let cfg = parse_config_spec("base=40,min=40,factor=1.5,smoothing=8,max=200").unwrap();
+        let cfg =
+            parse_config_spec("target=ewma,base=40,min=40,factor=1.5,smoothing=8,max=200").unwrap();
         assert_eq!(cfg.base_delay_ms, 40);
         assert_eq!(cfg.min_delay_ms, 40);
         assert_eq!(cfg.adaptive_factor, 1.5);
@@ -972,6 +1122,13 @@ mod tests {
         let default = parse_config_spec("").unwrap();
         assert_eq!(default.base_delay_ms, 60);
         assert_eq!(default.adaptive_factor, 2.0);
+        assert_eq!(default.target_mode, TargetMode::Histogram);
+        assert_eq!(default.histogram_quantile, 0.95);
+        assert_eq!(default.histogram_slow_forgetting, 0.999);
+        assert_eq!(default.max_delay_ms, 120);
+        assert_eq!(default.warmup_packets, 4);
+        assert_eq!(default.end_grace_ms, 60);
+        assert!(!default.catchup.enabled);
         // invalid: min > base; factor out of range; unknown key
         assert!(parse_config_spec("base=40,min=60").is_err());
         assert!(parse_config_spec("factor=9").is_err());
@@ -1030,9 +1187,31 @@ mod tests {
             (n6.warmup_packets, n6.warmup_jump_frames, n6.end_grace_ms),
             (4, 5, 60)
         );
+        assert_eq!(n6, JitterConfig::default(), "N6 is the default");
+        assert!(!n6.catchup.enabled);
+        let n5 = get("N5");
+        assert_eq!(n5.histogram_slow_forgetting, 0.9993);
+        assert_eq!(n5.histogram_quantile, 0.95);
+        assert_eq!(n5.max_delay_ms, 120);
+        // C600/C800 are N6 + catch-up with 100/300 ms headroom.
+        let c600 = get("C600");
+        let c800 = get("C800");
+        assert!(c600.catchup.enabled && c800.catchup.enabled);
+        assert_eq!(c600.catchup.overflow_headroom_ms, 100);
+        assert_eq!(c800.catchup.overflow_headroom_ms, 300);
+        assert_eq!(c600.catchup.trigger_excess_ms, 80);
+        assert_eq!(c600.catchup.stop_excess_ms, 40);
+        assert_eq!(c600.catchup.cooldown_ms, 200);
+        assert_eq!(c600.catchup.low_energy_dbfs, -40.0);
+        assert!(c600.catchup.emergency_enabled);
+        assert_eq!(c600.histogram_slow_forgetting, 0.999);
+        assert_eq!(c600.max_delay_ms, 120);
         // G0 must remain the legacy EWMA default.
         let g0 = get("G0");
         assert_eq!(g0.target_mode, TargetMode::Ewma);
+        assert_eq!(g0.max_delay_ms, 200);
+        assert_eq!(g0.histogram_quantile, 0.97);
+        assert_eq!(g0.histogram_slow_forgetting, 0.9993);
         assert_eq!(g0.warmup_packets, 0);
         assert_eq!(g0.end_grace_ms, 0);
     }
@@ -1089,5 +1268,168 @@ mod tests {
         // No spike → zeros.
         let stats = spike_stats(&[(0, 60), (1_000_000, 80), (2_000_000, 60)], 60);
         assert_eq!((stats.count, stats.fallback_max_ms), (0, 0));
+    }
+
+    #[test]
+    fn catchup_disabled_matches_n6_field_by_field() {
+        let mut rows = make_rows(40, 20, 24, 50);
+        rows.sort_by_key(|row| (row.arrival_us, row.seq));
+        let trace = ArrivalTrace { rows };
+        let options = ReplayOptions {
+            tail_ms: 600,
+            ..ReplayOptions::default()
+        };
+        let n6 = replay_trace(&trace, &JitterConfig::default(), &options).unwrap();
+        // Even with non-default catch-up tuning fields, enabled=false must be
+        // exactly N6: no headroom, no drops, no counters, same target metrics.
+        let off = JitterConfig {
+            catchup: CatchupConfig {
+                enabled: false,
+                overflow_headroom_ms: 100,
+                low_energy_dbfs: -10.0,
+                emergency_enabled: false,
+                ..CatchupConfig::default()
+            },
+            ..JitterConfig::default()
+        };
+        let disabled = replay_trace(&trace, &off, &options).unwrap();
+        assert_eq!(n6, disabled);
+        let counts = n6[0].worst;
+        assert_eq!(counts.catchup_activations, 0);
+        assert_eq!(counts.catchup_dropped_frames, 0);
+        assert_eq!(counts.catchup_emergency_events, 0);
+        assert_eq!(counts.catchup_emergency_dropped_frames, 0);
+    }
+
+    #[test]
+    fn replay_reports_buffer_over_target_and_backlog_episode_metrics() {
+        let payload = opus_payload();
+        let mut rows: Vec<ArrivalRow> = (0..10u16)
+            .map(|seq| ArrivalRow {
+                arrival_us: 0,
+                seq,
+                ts: u32::from(seq) * 960,
+                epoch: 0,
+                slot: 1,
+                payload: payload.clone(),
+            })
+            .collect();
+        rows.extend((10..40u16).map(|seq| ArrivalRow {
+            arrival_us: u64::from(seq - 9) * 20_000,
+            seq,
+            ts: u32::from(seq) * 960,
+            epoch: 0,
+            slot: 1,
+            payload: payload.clone(),
+        }));
+        let trace = ArrivalTrace { rows };
+        let options = ReplayOptions {
+            tail_ms: 600,
+            ..ReplayOptions::default()
+        };
+        let summary = &replay_trace(&trace, &JitterConfig::default(), &options).unwrap()[0];
+        assert!(
+            summary.over_target_plus_100_ms > 0,
+            "burst buffers above target+100ms: {summary:?}"
+        );
+        assert!(summary.max_backlog_ms > 0, "{summary:?}");
+        assert_eq!(summary.backlog_unresolved, 0);
+        assert_eq!(
+            summary.over_target_plus_100_ms,
+            summary
+                .phases
+                .iter()
+                .map(|phase| phase.over_target_plus_100_ms)
+                .max()
+                .unwrap()
+        );
+        assert_eq!(
+            summary.max_backlog_ms,
+            summary
+                .phases
+                .iter()
+                .map(|phase| phase.max_backlog_ms)
+                .max()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn catchup_headroom_600_and_800_reduce_burst_overflow() {
+        // 35 high-energy frames all arrive at t=0: N6's 25-frame hard cap drops
+        // 10; C600 (30-frame soft cap) drops 5; C800 (40-frame soft cap) drops 0.
+        let payload = opus_payload();
+        let rows: Vec<ArrivalRow> = (0..35u16)
+            .map(|seq| ArrivalRow {
+                arrival_us: 0,
+                seq,
+                ts: u32::from(seq) * 960,
+                epoch: 0,
+                slot: 1,
+                payload: payload.clone(),
+            })
+            .collect();
+        let trace = ArrivalTrace { rows };
+        let options = ReplayOptions {
+            tail_ms: 600,
+            ..ReplayOptions::default()
+        };
+        let presets = replay_presets();
+        let get = |name: &str| {
+            presets
+                .iter()
+                .find(|(candidate, _)| *candidate == name)
+                .map(|(_, config)| config.clone())
+                .unwrap()
+        };
+        let n6 = &replay_trace(&trace, &get("N6"), &options).unwrap()[0];
+        let c600 = &replay_trace(&trace, &get("C600"), &options).unwrap()[0];
+        let c800 = &replay_trace(&trace, &get("C800"), &options).unwrap()[0];
+        assert_eq!(n6.worst.overflow, 10);
+        assert_eq!(c600.worst.overflow, 5);
+        assert_eq!(c800.worst.overflow, 0);
+        assert_eq!(c800.worst.catchup_dropped_frames, 0, "tone is high-energy");
+        assert_eq!(c800.worst.catchup_emergency_events, 0);
+        assert_eq!(c800.worst.decode_errors, 0);
+        assert_eq!(c600.worst.decode_errors, 0);
+        assert!(describe_config(&get("C600")).contains("headroom=100"));
+        assert!(describe_config(&get("C800")).contains("headroom=300"));
+    }
+
+    #[test]
+    fn catchup_config_spec_parses_switches_and_rejects_bad_values() {
+        let cfg = parse_config_spec(
+            "catchup=on,headroom=100,trigger=80,stop=40,confirm=1,cooldown=200,low_dbfs=-40,emergency=off,emergency_excess=240,emergency_hold=1000",
+        )
+        .unwrap();
+        assert!(cfg.catchup.enabled);
+        assert_eq!(cfg.catchup.overflow_headroom_ms, 100);
+        assert_eq!(cfg.catchup.trigger_excess_ms, 80);
+        assert_eq!(cfg.catchup.stop_excess_ms, 40);
+        assert_eq!(cfg.catchup.cooldown_ms, 200);
+        assert_eq!(cfg.catchup.low_energy_dbfs, -40.0);
+        assert!(!cfg.catchup.emergency_enabled);
+        assert_eq!(cfg.catchup.emergency_excess_ms, 240);
+        assert_eq!(cfg.catchup.emergency_hold_ms, 1000);
+        // Catch-up inherits the N6 default target settings.
+        assert_eq!(cfg.histogram_quantile, 0.95);
+        assert_eq!(cfg.max_delay_ms, 120);
+        assert_eq!(
+            cfg.catchup,
+            CatchupConfig {
+                enabled: true,
+                overflow_headroom_ms: 100,
+                emergency_enabled: false,
+                ..CatchupConfig::default()
+            }
+        );
+        assert!(parse_config_spec("catchup=maybe").is_err());
+        assert!(
+            parse_config_spec("headroom=110").is_err(),
+            "must be 20 ms multiple"
+        );
+        assert!(parse_config_spec("trigger=20,stop=40").is_err());
+        assert!(parse_config_spec("low_dbfs=-5").is_err());
+        assert!(parse_config_spec("catchup=on,emergency=off").is_ok());
     }
 }

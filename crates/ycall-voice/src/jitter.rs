@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 pub const FRAME_MS: u32 = 20;
 pub const DEFAULT_BASE_DELAY_MS: u32 = 60;
 pub const DEFAULT_MIN_DELAY_MS: u32 = 60;
-pub const DEFAULT_MAX_DELAY_MS: u32 = 200;
+/// N6 default target cap (q=0.95, slow=0.999, max=120).
+pub const DEFAULT_MAX_DELAY_MS: u32 = 120;
 pub const DEFAULT_MAX_BUFFER_MS: u32 = 500;
 pub const DEFAULT_MAX_CONCEAL: u32 = 5;
 pub const DEFAULT_GAP_RESET_MS: u32 = 500;
@@ -18,17 +19,17 @@ pub const DEFAULT_ADAPTIVE_FACTOR: f64 = 2.0;
 /// Default EWMA divisor: 1/16 is the RFC 3550 style smoothing factor
 /// (~16 packets).
 pub const DEFAULT_JITTER_SMOOTHING: f64 = 16.0;
-/// Legacy defaults keep G0 behavior until the step-5 default switch.
-pub const DEFAULT_WARMUP_PACKETS: u32 = 0;
+/// N6 default: first 4 packets of a seq-jump speech run are warm-up.
+pub const DEFAULT_WARMUP_PACKETS: u32 = 4;
 /// A forward seq jump of at least this many frames marks a new speech run.
 pub const DEFAULT_WARMUP_JUMP_FRAMES: u32 = 5;
-/// Legacy default: 0 disables the client-side end-of-speech grace.
-pub const DEFAULT_END_GRACE_MS: u32 = 0;
-/// Legacy default target estimator; N0 switches to `Histogram`.
-pub const DEFAULT_TARGET_MODE: TargetMode = TargetMode::Ewma;
-pub const DEFAULT_HISTOGRAM_QUANTILE: f64 = 0.97;
-/// Slow histogram forgetting (NetEq-style; ~28.6 s mean memory at 50 pps).
-pub const DEFAULT_HISTOGRAM_SLOW_FORGETTING: f64 = 0.9993;
+/// N6 default: client-side end-of-speech grace (60 ms, 3 frames).
+pub const DEFAULT_END_GRACE_MS: u32 = 60;
+/// N6 default target estimator.
+pub const DEFAULT_TARGET_MODE: TargetMode = TargetMode::Histogram;
+pub const DEFAULT_HISTOGRAM_QUANTILE: f64 = 0.95;
+/// N6 slow histogram forgetting (~14.3 s mean memory at 50 pps).
+pub const DEFAULT_HISTOGRAM_SLOW_FORGETTING: f64 = 0.999;
 /// Fast "spike guard" histogram forgetting (~2 s mean memory at 50 pps).
 pub const DEFAULT_HISTOGRAM_FAST_FORGETTING: f64 = 0.99;
 /// Below this many post-warm-up packets the histogram target falls back to
@@ -41,6 +42,17 @@ pub const HISTOGRAM_BINS: usize = 50;
 pub const TARGET_BUFFER_FRACTION_NUM: u32 = 3;
 pub const TARGET_BUFFER_FRACTION_DEN: u32 = 4;
 
+/// 4a low-energy catch-up defaults. `enabled = false` keeps N6 identical.
+pub const DEFAULT_CATCHUP_TRIGGER_EXCESS_MS: u32 = 80;
+pub const DEFAULT_CATCHUP_STOP_EXCESS_MS: u32 = 40;
+pub const DEFAULT_CATCHUP_CONFIRM_TICKS: u32 = 1;
+pub const DEFAULT_CATCHUP_COOLDOWN_MS: u32 = 200;
+pub const DEFAULT_CATCHUP_LOW_ENERGY_DBFS: f32 = -40.0;
+/// Soft buffer cap when catch-up is enabled: 500 + 300 = 800 ms (40 frames).
+pub const DEFAULT_CATCHUP_HEADROOM_MS: u32 = 300;
+pub const DEFAULT_CATCHUP_EMERGENCY_EXCESS_MS: u32 = 240;
+pub const DEFAULT_CATCHUP_EMERGENCY_HOLD_MS: u32 = 1000;
+
 /// How the playout target delay is estimated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetMode {
@@ -50,12 +62,55 @@ pub enum TargetMode {
     Histogram,
 }
 
+/// 4a catch-up (state machine + low-energy frame drop, no WSOLA). Disabled by
+/// default; `--catchup` / `catchup=on` enables it. All thresholds are relative
+/// to the current target: `excess = buffered_ms - target_delay_ms`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatchupConfig {
+    pub enabled: bool,
+    /// Start dropping when `excess >= trigger_excess_ms`.
+    pub trigger_excess_ms: u32,
+    /// Stop when `excess <= stop_excess_ms`.
+    pub stop_excess_ms: u32,
+    /// Consecutive ticks above the trigger needed before active.
+    pub confirm_ticks: u32,
+    pub cooldown_ms: u32,
+    /// Drop decoded frames whose RMS is below this dBFS (only when active).
+    pub low_energy_dbfs: f32,
+    /// Extra buffer headroom above `max_buffer_ms` while catch-up is enabled;
+    /// the older-drop overflow policy only applies above this soft cap.
+    pub overflow_headroom_ms: u32,
+    /// Emergency fallback: if excess stays above `emergency_excess_ms` for
+    /// `emergency_hold_ms` with no low-energy drop, drop the oldest packets
+    /// down to `target + stop_excess_ms`.
+    pub emergency_enabled: bool,
+    pub emergency_excess_ms: u32,
+    pub emergency_hold_ms: u32,
+}
+
+impl Default for CatchupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_excess_ms: DEFAULT_CATCHUP_TRIGGER_EXCESS_MS,
+            stop_excess_ms: DEFAULT_CATCHUP_STOP_EXCESS_MS,
+            confirm_ticks: DEFAULT_CATCHUP_CONFIRM_TICKS,
+            cooldown_ms: DEFAULT_CATCHUP_COOLDOWN_MS,
+            low_energy_dbfs: DEFAULT_CATCHUP_LOW_ENERGY_DBFS,
+            overflow_headroom_ms: DEFAULT_CATCHUP_HEADROOM_MS,
+            emergency_enabled: true,
+            emergency_excess_ms: DEFAULT_CATCHUP_EMERGENCY_EXCESS_MS,
+            emergency_hold_ms: DEFAULT_CATCHUP_EMERGENCY_HOLD_MS,
+        }
+    }
+}
+
 /// Recent `arrival - seq * 20ms` samples used for the playout anchor.
 const ANCHOR_WINDOW: usize = 100;
 /// A timestamp jump larger than one second starts a new speech segment.
 const TS_JUMP_SAMPLES: u32 = 48_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JitterConfig {
     /// Baseline delay; target = clamp(base + adaptive_factor * J, min, max).
     pub base_delay_ms: u32,
@@ -93,6 +148,8 @@ pub struct JitterConfig {
     /// Cold-start threshold: below this many post-warm-up samples the target
     /// falls back to `base_delay_ms` (N0: 100).
     pub histogram_min_packets: u32,
+    /// 4a catch-up; default disabled (N6 / legacy behavior).
+    pub catchup: CatchupConfig,
 }
 
 impl Default for JitterConfig {
@@ -114,7 +171,32 @@ impl Default for JitterConfig {
             histogram_slow_forgetting: DEFAULT_HISTOGRAM_SLOW_FORGETTING,
             histogram_fast_forgetting: DEFAULT_HISTOGRAM_FAST_FORGETTING,
             histogram_min_packets: DEFAULT_HISTOGRAM_MIN_PACKETS,
+            catchup: CatchupConfig::default(),
         }
+    }
+}
+
+/// The pre-5e baseline (`G0`): EWMA target, legacy buffer, no warm-up or
+/// end-grace, catch-up disabled. Kept as an explicit preset for A/B replay.
+pub fn legacy_ewma_config() -> JitterConfig {
+    JitterConfig {
+        base_delay_ms: 60,
+        min_delay_ms: 60,
+        max_delay_ms: 200,
+        adaptive_factor: 2.0,
+        jitter_smoothing: 16.0,
+        max_buffer_ms: 500,
+        max_conceal: 5,
+        gap_reset_ms: 500,
+        warmup_packets: 0,
+        warmup_jump_frames: 5,
+        end_grace_ms: 0,
+        target_mode: TargetMode::Ewma,
+        histogram_quantile: 0.97,
+        histogram_slow_forgetting: 0.9993,
+        histogram_fast_forgetting: 0.99,
+        histogram_min_packets: 100,
+        catchup: CatchupConfig::default(),
     }
 }
 
@@ -201,6 +283,59 @@ impl JitterConfig {
                 self.histogram_min_packets
             ));
         }
+        let catchup = &self.catchup;
+        if !(20..=1000).contains(&catchup.trigger_excess_ms) {
+            return Err(format!(
+                "catchup.trigger_excess_ms 需在 20..=1000 之间（当前 {}）",
+                catchup.trigger_excess_ms
+            ));
+        }
+        if catchup.stop_excess_ms > catchup.trigger_excess_ms {
+            return Err(format!(
+                "catchup.stop_excess_ms（{}）必须 ≤ trigger_excess_ms（{}）",
+                catchup.stop_excess_ms, catchup.trigger_excess_ms
+            ));
+        }
+        if !(1..=10).contains(&catchup.confirm_ticks) {
+            return Err(format!(
+                "catchup.confirm_ticks 需在 1..=10 之间（当前 {}）",
+                catchup.confirm_ticks
+            ));
+        }
+        if catchup.cooldown_ms > 5000 {
+            return Err(format!(
+                "catchup.cooldown_ms 需在 0..=5000 之间（当前 {}）",
+                catchup.cooldown_ms
+            ));
+        }
+        if !catchup.low_energy_dbfs.is_finite()
+            || !(-80.0..=-10.0).contains(&catchup.low_energy_dbfs)
+        {
+            return Err(format!(
+                "catchup.low_energy_dbfs 需在 -80..=-10 dBFS 之间（当前 {}）",
+                catchup.low_energy_dbfs
+            ));
+        }
+        if catchup.overflow_headroom_ms > 2000
+            || !catchup.overflow_headroom_ms.is_multiple_of(FRAME_MS)
+        {
+            return Err(format!(
+                "catchup.overflow_headroom_ms 需为 20 的倍数且在 0..=2000 之间（当前 {}）",
+                catchup.overflow_headroom_ms
+            ));
+        }
+        if !(80..=2000).contains(&catchup.emergency_excess_ms) {
+            return Err(format!(
+                "catchup.emergency_excess_ms 需在 80..=2000 之间（当前 {}）",
+                catchup.emergency_excess_ms
+            ));
+        }
+        if !(100..=10_000).contains(&catchup.emergency_hold_ms) {
+            return Err(format!(
+                "catchup.emergency_hold_ms 需在 100..=10000 之间（当前 {}）",
+                catchup.emergency_hold_ms
+            ));
+        }
         Ok(())
     }
 }
@@ -254,6 +389,28 @@ pub struct JitterStats {
     pub speech_ends: u64,
     /// A seq-contiguous packet arrived after an end_grace end (same run).
     pub end_grace_resumes: u64,
+    /// 4a catch-up: Idle → Active transitions.
+    pub catchup_activations: u64,
+    /// 4a low-energy frames dropped and replaced by the next already-due frame.
+    pub catchup_dropped_frames: u64,
+    /// 4a emergency fallback: oldest-drop episodes (excess > threshold for the
+    /// hold time with no low-energy drop available).
+    pub catchup_emergency_events: u64,
+    /// Packets dropped by the emergency oldest-drop fallback.
+    pub catchup_emergency_dropped_frames: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatchupState {
+    Idle,
+    Active,
+    Cooldown,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CatchupDecision {
+    allow_low_energy_drop: bool,
+    emergency_drop: bool,
 }
 
 /// A warm-up packet kept until the post-warm-up anchor is known: delay > 100 ms
@@ -353,6 +510,11 @@ pub struct JitterBuffer {
     warmup_records: Vec<WarmupRecord>,
     /// end_grace_ms ended the current speech tail; a contiguous arrival resumes.
     ended: bool,
+    /// 4a catch-up state machine + timers (all reset per segment).
+    catchup_state: CatchupState,
+    catchup_above_ticks: u32,
+    catchup_cooldown_until: Option<Instant>,
+    catchup_high_excess_since: Option<Instant>,
     stats: JitterStats,
 }
 
@@ -383,6 +545,10 @@ impl JitterBuffer {
             warmup_remaining: 0,
             warmup_records: Vec::new(),
             ended: false,
+            catchup_state: CatchupState::Idle,
+            catchup_above_ticks: 0,
+            catchup_cooldown_until: None,
+            catchup_high_excess_since: None,
             stats: JitterStats::default(),
         }
     }
@@ -478,6 +644,138 @@ impl JitterBuffer {
         self.histogram_samples += 1;
     }
 
+    fn effective_max_buffer_frames(&self) -> usize {
+        let base = (self.config.max_buffer_ms / FRAME_MS).max(1) as usize;
+        if self.config.catchup.enabled {
+            base + (self.config.catchup.overflow_headroom_ms / FRAME_MS) as usize
+        } else {
+            base
+        }
+    }
+
+    fn frame_rms(pcm: &[i16; FRAME_SAMPLES]) -> f64 {
+        let sum: f64 = pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        (sum / FRAME_SAMPLES as f64).sqrt()
+    }
+
+    fn low_energy_rms_limit(dbfs: f32) -> f64 {
+        32768.0 * 10f64.powf(f64::from(dbfs) / 20.0)
+    }
+
+    /// Due time of the next expected frame relative to `now` (<= 0 means the
+    /// next frame is already due and may be played immediately after a drop).
+    fn next_due_in_ms(&self, now: Instant) -> i64 {
+        let target_ms = i64::from(self.target_delay_ms());
+        let due_ms = self.anchor_ms() + target_ms + self.next_rel * i64::from(FRAME_MS);
+        let now_ms = now.saturating_duration_since(self.origin).as_millis() as i64;
+        due_ms - now_ms
+    }
+
+    /// 4a state machine for one tick. `excess = buffered_ms - target_delay_ms`.
+    /// Emergency fallback has priority over low-energy catch-up.
+    fn catchup_before_tick(&mut self, now: Instant, target_ms: u32) -> CatchupDecision {
+        let config = self.config.catchup.clone();
+        if !config.enabled {
+            return CatchupDecision::default();
+        }
+        let buffered_ms = (self.packets.len() as u32).saturating_mul(FRAME_MS);
+        let excess_ms = buffered_ms.saturating_sub(target_ms);
+
+        if let Some(until) = self.catchup_cooldown_until
+            && now >= until
+        {
+            self.catchup_cooldown_until = None;
+            if self.catchup_state == CatchupState::Cooldown {
+                self.catchup_state = CatchupState::Idle;
+            }
+        }
+
+        // Emergency fallback: excess > 240 ms for > 1 s with no low-energy drop.
+        if config.emergency_enabled && excess_ms > config.emergency_excess_ms {
+            match self.catchup_high_excess_since {
+                None => self.catchup_high_excess_since = Some(now),
+                Some(since)
+                    if now.saturating_duration_since(since)
+                        >= Duration::from_millis(u64::from(config.emergency_hold_ms)) =>
+                {
+                    self.catchup_high_excess_since = None;
+                    self.catchup_state = CatchupState::Cooldown;
+                    self.catchup_above_ticks = 0;
+                    self.catchup_cooldown_until =
+                        Some(now + Duration::from_millis(u64::from(config.cooldown_ms)));
+                    return CatchupDecision {
+                        allow_low_energy_drop: false,
+                        emergency_drop: true,
+                    };
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.catchup_high_excess_since = None;
+        }
+
+        match self.catchup_state {
+            CatchupState::Idle => {
+                if excess_ms >= config.trigger_excess_ms {
+                    self.catchup_above_ticks += 1;
+                    if self.catchup_above_ticks >= config.confirm_ticks.max(1) {
+                        self.catchup_above_ticks = 0;
+                        self.catchup_state = CatchupState::Active;
+                        self.stats.catchup_activations += 1;
+                        CatchupDecision {
+                            allow_low_energy_drop: true,
+                            emergency_drop: false,
+                        }
+                    } else {
+                        CatchupDecision::default()
+                    }
+                } else {
+                    self.catchup_above_ticks = 0;
+                    CatchupDecision::default()
+                }
+            }
+            CatchupState::Active => {
+                if excess_ms <= config.stop_excess_ms {
+                    self.catchup_state = CatchupState::Cooldown;
+                    self.catchup_above_ticks = 0;
+                    self.catchup_cooldown_until =
+                        Some(now + Duration::from_millis(u64::from(config.cooldown_ms)));
+                    CatchupDecision::default()
+                } else {
+                    CatchupDecision {
+                        allow_low_energy_drop: true,
+                        emergency_drop: false,
+                    }
+                }
+            }
+            CatchupState::Cooldown => CatchupDecision::default(),
+        }
+    }
+
+    fn catchup_note_low_energy_drop(&mut self, now: Instant) {
+        // Any low-energy drop restarts the "no droppable frame" emergency timer.
+        self.catchup_high_excess_since = Some(now);
+    }
+
+    /// Emergency fallback: drop the oldest queued packets until the buffer is
+    /// back near the target (`target + stop_excess_ms`). Dropped packets that
+    /// are the next expected frame advance `next_rel` (skip, no PLC burst).
+    fn drop_oldest_for_emergency(&mut self, target_ms: u32, stop_ms: u32) -> u64 {
+        let keep = ((target_ms / FRAME_MS) as usize) + stop_ms.div_ceil(FRAME_MS) as usize;
+        let mut dropped = 0u64;
+        while self.packets.len() > keep {
+            let Some(oldest) = self.packets.keys().next().copied() else {
+                break;
+            };
+            self.packets.remove(&oldest);
+            dropped += 1;
+            if oldest == self.next_rel {
+                self.next_rel += 1;
+            }
+        }
+        dropped
+    }
+
     fn rel_ext(&self, seq: u16) -> i64 {
         // Unwrap relative to the next expected sequence instead of the first
         // packet: an i16 difference from the first packet would wrap after
@@ -501,6 +799,10 @@ impl JitterBuffer {
         self.started = false;
         self.resync = false;
         self.ended = false;
+        self.catchup_state = CatchupState::Idle;
+        self.catchup_above_ticks = 0;
+        self.catchup_cooldown_until = None;
+        self.catchup_high_excess_since = None;
     }
 
     fn is_new_speech_segment(&self, arrival: Instant, ts: u32) -> bool {
@@ -690,7 +992,7 @@ impl JitterBuffer {
         }
 
         self.packets.insert(rel, packet);
-        let max_frames = (self.config.max_buffer_ms / FRAME_MS).max(1) as usize;
+        let max_frames = self.effective_max_buffer_frames();
         while self.packets.len() > max_frames {
             if let Some(oldest) = self.packets.keys().next().copied() {
                 self.packets.remove(&oldest);
@@ -741,9 +1043,48 @@ impl JitterBuffer {
         }
     }
 
-    /// Advance by one 20 ms slot. Returns the next frame, a concealed frame
-    /// (FEC or PLC), or Silence while waiting for the initial delay / resync.
+    /// Advance by one 20 ms slot. When `catchup.enabled`, this wraps the core
+    /// tick with the 4a state machine: low-energy frames can be dropped when
+    /// the next frame is already due, and the emergency fallback can drop the
+    /// oldest packets after sustained excess with no low-energy drop available.
     pub fn tick(&mut self, now: Instant, decoder: &mut VoiceDecoder) -> JitterOutput {
+        if !self.config.catchup.enabled {
+            return self.tick_core(now, decoder);
+        }
+        if self.epoch.is_none() || self.resync {
+            return self.tick_core(now, decoder);
+        }
+        let target_ms = self.target_delay_ms();
+        let decision = self.catchup_before_tick(now, target_ms);
+        if decision.emergency_drop {
+            let dropped =
+                self.drop_oldest_for_emergency(target_ms, self.config.catchup.stop_excess_ms);
+            if dropped > 0 {
+                self.stats.catchup_emergency_events += 1;
+                self.stats.catchup_emergency_dropped_frames += dropped;
+            }
+        }
+        let first = self.tick_core(now, decoder);
+        if decision.allow_low_energy_drop
+            && let JitterOutput::Frame(pcm) = &first
+            && Self::frame_rms(pcm)
+                < Self::low_energy_rms_limit(self.config.catchup.low_energy_dbfs)
+            && self.packets.contains_key(&self.next_rel)
+            && self.next_due_in_ms(now) <= 0
+        {
+            // Drop the low-energy frame and play the next (already due) frame
+            // in the same tick: consume 2 frames, emit 1. `played` counts only
+            // frames actually emitted; the drop is reported separately.
+            self.stats.played = self.stats.played.saturating_sub(1);
+            self.stats.catchup_dropped_frames += 1;
+            self.catchup_note_low_energy_drop(now);
+            return self.tick_core(now, decoder);
+        }
+        first
+    }
+
+    /// Core single-slot tick (legacy / N6 behavior; no catch-up).
+    fn tick_core(&mut self, now: Instant, decoder: &mut VoiceDecoder) -> JitterOutput {
         if self.epoch.is_none() || self.resync {
             self.stats.silence_ticks += 1;
             return JitterOutput::Silence;
@@ -814,6 +1155,14 @@ impl Default for JitterBuffer {
 mod tests {
     use super::*;
     use crate::codec::VoiceEncoder;
+
+    fn legacy() -> JitterConfig {
+        crate::jitter::legacy_ewma_config()
+    }
+
+    fn new_legacy() -> JitterBuffer {
+        JitterBuffer::with_config(legacy())
+    }
 
     fn speech_signal(frames: usize) -> Vec<i16> {
         (0..frames * FRAME_SAMPLES)
@@ -927,7 +1276,7 @@ mod tests {
         let encoded = encode_plain(&sweep_signal(6));
         let expected = reference_decode(&encoded);
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let events = vec![
             (0u64, packet(0, 0, 0, &encoded[0])),
@@ -949,7 +1298,7 @@ mod tests {
     fn single_loss_uses_fec_from_the_next_packet() {
         let encoded = encode_fec(&speech_signal(12), 15);
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let mut events = Vec::new();
         for (i, bytes) in encoded.iter().enumerate() {
@@ -968,7 +1317,7 @@ mod tests {
     fn double_loss_uses_plc_then_fec_from_the_next_packet() {
         let encoded = encode_fec(&speech_signal(12), 20);
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let mut events = Vec::new();
         for (i, bytes) in encoded.iter().enumerate() {
@@ -987,7 +1336,7 @@ mod tests {
     fn ten_consecutive_losses_conceal_five_then_silence_and_resync() {
         let encoded = encode_fec(&speech_signal(18), 20);
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let mut events = Vec::new();
         for (i, bytes) in encoded.iter().enumerate() {
@@ -1009,7 +1358,7 @@ mod tests {
         let encoded = encode_plain(&sweep_signal(4));
         let expected = reference_decode(&encoded);
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let seqs: [u16; 4] = [65534, 65535, 0, 1];
         let events = seqs
@@ -1030,7 +1379,7 @@ mod tests {
         let expected_a = reference_decode(&a);
         let expected_b = reference_decode(&b);
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let events_a: Vec<(u64, JitterPacket)> = (0..4usize)
             .map(|i| (i as u64 * 20, packet(i as u16, 0, i as u32 * 960, &a[i])))
@@ -1059,7 +1408,7 @@ mod tests {
         let total = 100usize;
         let encoded = encode_plain(&sweep_signal(total));
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let mut events = Vec::new();
         for (i, bytes) in encoded.iter().enumerate() {
@@ -1113,7 +1462,7 @@ mod tests {
         let total = 100usize;
         let encoded = encode_plain(&speech_signal(total));
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         // 1 s of speech (50 frames), then a 2 s gap, then 1 s of speech again.
         // Ticks run during the speech, then stop through the pause (like a
@@ -1159,7 +1508,7 @@ mod tests {
     fn large_timestamp_jump_also_starts_a_new_segment() {
         let encoded = encode_plain(&speech_signal(12));
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let mut events = Vec::new();
         for (i, bytes) in encoded.iter().enumerate().take(6) {
@@ -1182,7 +1531,7 @@ mod tests {
     fn buffer_over_500ms_drops_the_oldest_packets() {
         let encoded = encode_plain(&sweep_signal(30));
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         for (i, bytes) in encoded.iter().enumerate() {
             jitter.push(
                 packet(i as u16, 0, i as u32 * 960, bytes),
@@ -1201,7 +1550,7 @@ mod tests {
         let mut jitter = JitterBuffer::with_config(JitterConfig {
             base_delay_ms: 40,
             min_delay_ms: 40,
-            ..JitterConfig::default()
+            ..legacy()
         });
         let encoded = encode_plain(&sweep_signal(12));
         let base = Instant::now();
@@ -1221,7 +1570,7 @@ mod tests {
         assert!(raised > 40, "target did not move: {raised}");
         jitter.jitter_ms = 500.0;
         assert_eq!(jitter.target_delay_ms(), 200);
-        let default = JitterBuffer::new();
+        let default = new_legacy();
         assert_eq!(default.target_delay_ms(), 60);
     }
 
@@ -1233,7 +1582,7 @@ mod tests {
         let total = 40_000usize;
         let encoded = encode_plain(&sweep_signal(1));
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let mut played = 0u64;
         let mut concealed = 0u64;
@@ -1344,7 +1693,7 @@ mod tests {
 
     fn simulate(encoded: &[Vec<u8>], mask: &[bool]) -> (Vec<JitterOutput>, JitterStats) {
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         let mut outputs = Vec::new();
         let frames = encoded.len();
@@ -1434,7 +1783,7 @@ mod tests {
         let config = JitterConfig::default();
         assert_eq!(config.base_delay_ms, 60);
         assert_eq!(config.min_delay_ms, 60);
-        assert_eq!(config.max_delay_ms, 200);
+        assert_eq!(config.max_delay_ms, 120);
         assert_eq!(config.max_buffer_ms, 500);
         assert_eq!(config.max_conceal, 5);
         assert_eq!(config.gap_reset_ms, 500);
@@ -1442,13 +1791,36 @@ mod tests {
         assert_eq!(config.jitter_smoothing, 16.0);
         assert_eq!(DEFAULT_ADAPTIVE_FACTOR, 2.0);
         assert_eq!(DEFAULT_JITTER_SMOOTHING, 16.0);
+        // N6 is the approved default.
+        assert_eq!(config.target_mode, TargetMode::Histogram);
+        assert_eq!(config.histogram_quantile, 0.95);
+        assert_eq!(config.histogram_slow_forgetting, 0.999);
+        assert_eq!(config.histogram_fast_forgetting, 0.99);
+        assert_eq!(config.histogram_min_packets, 100);
+        assert_eq!(config.warmup_packets, 4);
+        assert_eq!(config.warmup_jump_frames, 5);
+        assert_eq!(config.end_grace_ms, 60);
+        assert_eq!(config.catchup, CatchupConfig::default());
+        assert!(!config.catchup.enabled, "catch-up default off");
+        // Catch-up off must leave N6 behavior unchanged: 3 frames baseline.
         let mut default = JitterBuffer::new();
+        assert_eq!(default.target_delay_ms(), 60);
         default.jitter_ms = 40.0;
-        assert_eq!(default.target_delay_ms(), 140, "60 + 2 * 40");
+        assert_eq!(default.target_delay_ms(), 60);
+
+        // G0 / legacy EWMA stays available explicitly for A/B replay.
+        let legacy = legacy();
+        assert_eq!(legacy.target_mode, TargetMode::Ewma);
+        assert_eq!(legacy.max_delay_ms, 200);
+        assert_eq!(legacy.warmup_packets, 0);
+        assert_eq!(legacy.end_grace_ms, 0);
+        let mut legacy_jitter = new_legacy();
+        legacy_jitter.jitter_ms = 40.0;
+        assert_eq!(legacy_jitter.target_delay_ms(), 140, "60 + 2 * 40");
         // The window/segment limits are unchanged.
         assert_eq!(DEFAULT_BASE_DELAY_MS, 60);
         assert_eq!(DEFAULT_MIN_DELAY_MS, 60);
-        assert_eq!(DEFAULT_MAX_DELAY_MS, 200);
+        assert_eq!(DEFAULT_MAX_DELAY_MS, 120);
     }
 
     #[test]
@@ -1456,7 +1828,7 @@ mod tests {
         let target = |factor: f64| {
             let mut jitter = JitterBuffer::with_config(JitterConfig {
                 adaptive_factor: factor,
-                ..JitterConfig::default()
+                ..legacy()
             });
             jitter.jitter_ms = 40.0;
             jitter.target_delay_ms()
@@ -1471,7 +1843,7 @@ mod tests {
             adaptive_factor: 1.0,
             min_delay_ms: 40,
             max_delay_ms: 100,
-            ..JitterConfig::default()
+            ..legacy()
         });
         clamped.jitter_ms = 500.0;
         assert_eq!(clamped.target_delay_ms(), 100);
@@ -1484,7 +1856,7 @@ mod tests {
         let jitter_after_one_step = |smoothing: f64| {
             let mut jitter = JitterBuffer::with_config(JitterConfig {
                 jitter_smoothing: smoothing,
-                ..JitterConfig::default()
+                ..legacy()
             });
             let t0 = Instant::now();
             jitter.push(packet(0, 0, 0, &[]), t0);
@@ -1702,7 +2074,7 @@ mod tests {
     fn plc_split_counts_mid_loss_and_legacy_tail_separately() {
         let encoded = encode_plain(&sweep_signal(8));
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new();
+        let mut jitter = new_legacy();
         let mut decoder = VoiceDecoder::new().unwrap();
         // seq 4 is lost mid-speech; seq 0..3 and 5..7 arrive normally.
         let mut events: Vec<(u64, JitterPacket)> = Vec::new();
@@ -1862,6 +2234,7 @@ mod tests {
                 histogram_slow_forgetting: 0.9993,
                 histogram_fast_forgetting: fast,
                 histogram_min_packets: 100,
+                max_delay_ms: 200,
                 ..JitterConfig::default()
             }
         }
@@ -1964,6 +2337,208 @@ mod tests {
             jitter.target_delay_ms(),
             60,
             "warm-up packets must not enter the histogram target"
+        );
+    }
+
+    fn catchup_config() -> CatchupConfig {
+        CatchupConfig {
+            enabled: true,
+            ..CatchupConfig::default()
+        }
+    }
+
+    #[test]
+    fn catchup_drops_low_energy_frame_and_plays_next_due_frame_in_same_tick() {
+        // Encoded digital silence decodes well below -40 dBFS.
+        let encoded = encode_plain(&vec![0i16; 12 * FRAME_SAMPLES]);
+        let base = Instant::now();
+        let config = JitterConfig {
+            catchup: catchup_config(),
+            ..JitterConfig::default()
+        };
+        let mut jitter = JitterBuffer::with_config(config);
+        let mut decoder = VoiceDecoder::new().unwrap();
+        for seq in 0..8u16 {
+            jitter.push(
+                packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+                base,
+            );
+        }
+        let mut outputs = Vec::new();
+        for ms in (0..=140).step_by(20) {
+            outputs.push(jitter.tick(base + Duration::from_millis(ms), &mut decoder));
+        }
+        let stats = jitter.stats();
+        assert_eq!(
+            stats.catchup_activations, 1,
+            "8 buffered frames => excess 100 ms"
+        );
+        assert_eq!(
+            stats.catchup_dropped_frames, 2,
+            "two low-energy frames dropped"
+        );
+        assert_eq!(stats.played, 6, "8 arrivals - 2 drops, audible frames only");
+        assert_eq!(frames(&outputs).len(), 6);
+        assert_eq!(stats.late, 0);
+        assert_eq!(stats.plc_frames, 0);
+        assert_eq!(stats.overflow_dropped, 0);
+        assert_eq!(stats.catchup_emergency_events, 0);
+    }
+
+    #[test]
+    fn catchup_disabled_is_n6_identical_for_low_energy_and_overflow() {
+        let encoded = encode_plain(&vec![0i16; 12 * FRAME_SAMPLES]);
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::new(); // N6 default, catch-up off
+        let mut decoder = VoiceDecoder::new().unwrap();
+        for seq in 0..8u16 {
+            jitter.push(
+                packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+                base,
+            );
+        }
+        for ms in (0..=140).step_by(20) {
+            let _ = jitter.tick(base + Duration::from_millis(ms), &mut decoder);
+        }
+        let stats = jitter.stats();
+        assert_eq!(stats.played, 8);
+        assert_eq!(stats.catchup_activations, 0);
+        assert_eq!(stats.catchup_dropped_frames, 0);
+        assert_eq!(stats.catchup_emergency_events, 0);
+        assert_eq!(stats.catchup_emergency_dropped_frames, 0);
+        // Explicitly disabled catch-up with non-default tuning fields must also
+        // keep N6 behavior (no headroom, no drop, no counters).
+        let off = JitterConfig {
+            catchup: CatchupConfig {
+                enabled: false,
+                overflow_headroom_ms: 100,
+                low_energy_dbfs: -10.0,
+                ..CatchupConfig::default()
+            },
+            ..JitterConfig::default()
+        };
+        let mut jitter = JitterBuffer::with_config(off);
+        for seq in 0..8u16 {
+            jitter.push(
+                packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+                base,
+            );
+        }
+        for ms in (0..=140).step_by(20) {
+            let _ = jitter.tick(base + Duration::from_millis(ms), &mut decoder);
+        }
+        let stats = jitter.stats();
+        assert_eq!(stats.played, 8);
+        assert_eq!(stats.catchup_dropped_frames, 0);
+        assert_eq!(stats.overflow_dropped, 0);
+    }
+
+    #[test]
+    fn catchup_headroom_moves_soft_cap_to_30_or_40_frames() {
+        fn push_n(jitter: &mut JitterBuffer, count: usize, base: Instant) -> u16 {
+            for seq in 0..count {
+                jitter.push(
+                    JitterPacket {
+                        seq: seq as u16,
+                        epoch: 0,
+                        ts: seq as u32 * 960,
+                        opus: Vec::new(),
+                    },
+                    base,
+                );
+            }
+            count as u16
+        }
+        let base = Instant::now();
+        let mut off = JitterBuffer::new();
+        push_n(&mut off, 26, base);
+        assert_eq!(off.stats().overflow_dropped, 1, "N6 hard cap is 25 frames");
+
+        for (headroom, limit) in [(100u32, 30usize), (300u32, 40usize)] {
+            let config = JitterConfig {
+                catchup: CatchupConfig {
+                    enabled: true,
+                    overflow_headroom_ms: headroom,
+                    ..CatchupConfig::default()
+                },
+                ..JitterConfig::default()
+            };
+            let mut jitter = JitterBuffer::with_config(config);
+            let next_seq = push_n(&mut jitter, limit, base);
+            assert_eq!(jitter.stats().overflow_dropped, 0, "headroom {headroom}");
+            assert_eq!(jitter.buffered_packets(), limit);
+            jitter.push(
+                JitterPacket {
+                    seq: next_seq,
+                    epoch: 0,
+                    ts: u32::from(next_seq) * 960,
+                    opus: Vec::new(),
+                },
+                base,
+            );
+            assert_eq!(jitter.stats().overflow_dropped, 1, "above soft cap");
+        }
+    }
+
+    #[test]
+    fn catchup_emergency_drops_oldest_to_target_and_has_switch() {
+        let encoded = encode_plain(&speech_signal(110));
+        let base = Instant::now();
+        let run = |emergency_enabled: bool| {
+            let config = JitterConfig {
+                catchup: CatchupConfig {
+                    enabled: true,
+                    emergency_enabled,
+                    ..CatchupConfig::default()
+                },
+                ..JitterConfig::default()
+            };
+            let mut jitter = JitterBuffer::with_config(config);
+            let mut decoder = VoiceDecoder::new().unwrap();
+            // 30 high-energy frames arrive as a burst, then one per tick: the
+            // buffer stays ~30 frames (excess ~540 ms) for > 1 s and no frame
+            // is low-energy, so only the emergency fallback can act.
+            for seq in 0..30u16 {
+                jitter.push(
+                    packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+                    base,
+                );
+            }
+            for k in 0..=70u16 {
+                let seq = 30 + k;
+                let at = base + Duration::from_millis(u64::from(k) * 20);
+                jitter.push(
+                    packet(seq, 0, u32::from(seq) * 960, &encoded[seq as usize]),
+                    at,
+                );
+                let _ = jitter.tick(at, &mut decoder);
+            }
+            (
+                jitter.stats().catchup_emergency_events,
+                jitter.stats().catchup_emergency_dropped_frames,
+                jitter.stats().catchup_dropped_frames,
+                jitter.buffered_packets(),
+            )
+        };
+        let (events, dropped, low_drops, buffered) = run(true);
+        assert_eq!(events, 1, "one emergency episode after 1 s high excess");
+        assert!(
+            dropped >= 20,
+            "emergency drops down near target, got {dropped}"
+        );
+        assert_eq!(low_drops, 0, "all frames are high-energy");
+        assert!(
+            buffered <= 8,
+            "buffer must return near target (target 3 + stop 2), got {buffered}"
+        );
+
+        let (events, dropped, low_drops, buffered) = run(false);
+        assert_eq!(events, 0);
+        assert_eq!(dropped, 0);
+        assert_eq!(low_drops, 0);
+        assert!(
+            buffered >= 20,
+            "without emergency the backlog persists: {buffered}"
         );
     }
 }

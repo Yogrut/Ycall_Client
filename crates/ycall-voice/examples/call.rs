@@ -80,6 +80,7 @@ struct Args {
     jitter_warmup_packets: u32,
     jitter_warmup_jump: u32,
     jitter_end_grace_ms: u32,
+    catchup: ycall_voice::jitter::CatchupConfig,
     dump_sent: Option<std::path::PathBuf>,
     dump_mix: Option<std::path::PathBuf>,
     dump_arrivals: Option<std::path::PathBuf>,
@@ -123,6 +124,7 @@ fn parse_args() -> Result<Args, String> {
     let mut jitter_warmup_packets = ycall_voice::jitter::DEFAULT_WARMUP_PACKETS;
     let mut jitter_warmup_jump = ycall_voice::jitter::DEFAULT_WARMUP_JUMP_FRAMES;
     let mut jitter_end_grace_ms = ycall_voice::jitter::DEFAULT_END_GRACE_MS;
+    let mut catchup = ycall_voice::jitter::CatchupConfig::default();
     let mut dump_sent: Option<std::path::PathBuf> = None;
     let mut dump_mix: Option<std::path::PathBuf> = None;
     let mut dump_arrivals: Option<std::path::PathBuf> = None;
@@ -285,6 +287,61 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("--jitter-end-grace-ms 需要整数：{value}"))?;
             }
+            "--catchup" => catchup.enabled = true,
+            "--no-catchup" => catchup.enabled = false,
+            "--catchup-headroom-ms" => {
+                let value = raw.get(index).ok_or("--catchup-headroom-ms 缺少值")?;
+                index += 1;
+                catchup.overflow_headroom_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--catchup-headroom-ms 需要整数：{value}"))?;
+            }
+            "--catchup-trigger-ms" => {
+                let value = raw.get(index).ok_or("--catchup-trigger-ms 缺少值")?;
+                index += 1;
+                catchup.trigger_excess_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--catchup-trigger-ms 需要整数：{value}"))?;
+            }
+            "--catchup-stop-ms" => {
+                let value = raw.get(index).ok_or("--catchup-stop-ms 缺少值")?;
+                index += 1;
+                catchup.stop_excess_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--catchup-stop-ms 需要整数：{value}"))?;
+            }
+            "--catchup-cooldown-ms" => {
+                let value = raw.get(index).ok_or("--catchup-cooldown-ms 缺少值")?;
+                index += 1;
+                catchup.cooldown_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--catchup-cooldown-ms 需要整数：{value}"))?;
+            }
+            "--catchup-low-dbfs" => {
+                let value = raw.get(index).ok_or("--catchup-low-dbfs 缺少值")?;
+                index += 1;
+                catchup.low_energy_dbfs = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("--catchup-low-dbfs 需要数字：{value}"))?;
+            }
+            "--catchup-emergency" => catchup.emergency_enabled = true,
+            "--no-catchup-emergency" => catchup.emergency_enabled = false,
+            "--catchup-emergency-excess-ms" => {
+                let value = raw
+                    .get(index)
+                    .ok_or("--catchup-emergency-excess-ms 缺少值")?;
+                index += 1;
+                catchup.emergency_excess_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--catchup-emergency-excess-ms 需要整数：{value}"))?;
+            }
+            "--catchup-emergency-hold-ms" => {
+                let value = raw.get(index).ok_or("--catchup-emergency-hold-ms 缺少值")?;
+                index += 1;
+                catchup.emergency_hold_ms = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--catchup-emergency-hold-ms 需要整数：{value}"))?;
+            }
             "--dump-sent" => {
                 dump_sent = Some(
                     raw.get(index)
@@ -316,6 +373,9 @@ fn parse_args() -> Result<Args, String> {
                      \x20      [--jitter-target ewma|hist] [--jitter-quantile F] [--jitter-slow-forgetting F]\n\
                      \x20      [--jitter-fast-forgetting F] [--jitter-hist-min N] [--jitter-warmup-packets N]\n\
                      \x20      [--jitter-warmup-jump-frames N] [--jitter-end-grace-ms MS]\n\
+                     \x20      [--catchup] [--catchup-headroom-ms 300] [--catchup-trigger-ms 80]\n\
+                     \x20      [--catchup-stop-ms 40] [--catchup-cooldown-ms 200] [--catchup-low-dbfs -40]\n\
+                     \x20      [--catchup-emergency|--no-catchup-emergency] [--no-catchup]\n\
                      \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav] [--dump-arrivals FILE.csv]"
                 );
                 std::process::exit(0);
@@ -356,6 +416,7 @@ fn parse_args() -> Result<Args, String> {
             jitter_warmup_packets,
             jitter_warmup_jump,
             jitter_end_grace_ms,
+            catchup,
             dump_sent,
             dump_mix,
             dump_arrivals,
@@ -379,6 +440,7 @@ fn parse_args() -> Result<Args, String> {
         warmup_packets: jitter_warmup_packets,
         warmup_jump_frames: jitter_warmup_jump,
         end_grace_ms: jitter_end_grace_ms,
+        catchup: catchup.clone(),
         ..ycall_voice::jitter::JitterConfig::default()
     }
     .validate()?;
@@ -433,6 +495,7 @@ fn parse_args() -> Result<Args, String> {
         jitter_warmup_packets,
         jitter_warmup_jump,
         jitter_end_grace_ms,
+        catchup,
         dump_sent,
         dump_mix,
         dump_arrivals,
@@ -517,9 +580,10 @@ async fn run_async() -> Result<(), String> {
         && args.jitter_hist_min == ycall_voice::jitter::DEFAULT_HISTOGRAM_MIN_PACKETS
         && args.jitter_warmup_packets == ycall_voice::jitter::DEFAULT_WARMUP_PACKETS
         && args.jitter_warmup_jump == ycall_voice::jitter::DEFAULT_WARMUP_JUMP_FRAMES
-        && args.jitter_end_grace_ms == ycall_voice::jitter::DEFAULT_END_GRACE_MS;
+        && args.jitter_end_grace_ms == ycall_voice::jitter::DEFAULT_END_GRACE_MS
+        && args.catchup == ycall_voice::jitter::CatchupConfig::default();
     println!(
-        "调优参数: 播放环目标水位 {} 帧 | 抖动 base {} ms / min {} ms / adaptive {} / smoothing {} | 目标模式 {:?} quantile {} slow {} fast {} hist_min {} | warmup {} / seq跳变 {} | end_grace {} ms{}",
+        "调优参数: 播放环目标水位 {} 帧 | 抖动 base {} ms / min {} ms / adaptive {} / smoothing {} | 目标模式 {:?} quantile {} slow {} fast {} hist_min {} | warmup {} / seq跳变 {} | end_grace {} ms | catchup {}（headroom {} ms / trig {} ms / stop {} ms / cd {} ms / low {:.0} dBFS / em {}）{}",
         args.playback_target_frames,
         args.jitter_base_ms,
         args.jitter_min_ms,
@@ -533,6 +597,17 @@ async fn run_async() -> Result<(), String> {
         args.jitter_warmup_packets,
         args.jitter_warmup_jump,
         args.jitter_end_grace_ms,
+        if args.catchup.enabled { "on" } else { "off" },
+        args.catchup.overflow_headroom_ms,
+        args.catchup.trigger_excess_ms,
+        args.catchup.stop_excess_ms,
+        args.catchup.cooldown_ms,
+        args.catchup.low_energy_dbfs,
+        if args.catchup.emergency_enabled {
+            "on"
+        } else {
+            "off"
+        },
         if default_tuning {
             "（默认）"
         } else {
@@ -645,6 +720,7 @@ async fn run_async() -> Result<(), String> {
         warmup_packets: args.jitter_warmup_packets,
         warmup_jump_frames: args.jitter_warmup_jump,
         end_grace_ms: args.jitter_end_grace_ms,
+        catchup: args.catchup.clone(),
         ..ycall_voice::JitterConfig::default()
     };
     let mut call_config = CallConfig {
@@ -764,7 +840,7 @@ async fn run_async() -> Result<(), String> {
         }
         None => {
             println!(
-                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC 段中 {} / 段尾 {}（总 {}），FEC {}；underrun {}；stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）",
+                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC 段中 {} / 段尾 {}（总 {}），FEC {}；追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（丢 {} 帧）；underrun {}；stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）",
                 final_stats.sent_frames,
                 final_stats.recv_frames,
                 final_stats.mixer_totals.late,
@@ -774,6 +850,10 @@ async fn run_async() -> Result<(), String> {
                 final_stats.mixer_totals.plc_tail_frames,
                 final_stats.mixer_totals.plc_frames,
                 final_stats.mixer_totals.fec_recovered,
+                final_stats.mixer_totals.catchup_activations,
+                final_stats.mixer_totals.catchup_dropped_frames,
+                final_stats.mixer_totals.catchup_emergency_events,
+                final_stats.mixer_totals.catchup_emergency_dropped_frames,
                 final_stats.underruns,
                 final_stats.stream_errors,
                 final_stats.stream_errors_xrun,
