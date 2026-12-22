@@ -576,6 +576,11 @@ pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
         histogram_min_packets: 100,
         ..base.clone()
     };
+    let n5 = JitterConfig {
+        histogram_quantile: 0.95,
+        max_delay_ms: 120,
+        ..n0.clone()
+    };
     vec![
         ("G0", base.clone()),
         (
@@ -637,12 +642,14 @@ pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
         // Tuning candidate from a1/b1 only (EasyTier a-bob used only to
         // validate afterwards): q=0.95 + max_delay=120. N0 stays the approved
         // q=0.97/max=200 definition until review.
+        ("N5", n5.clone()),
+        // N6 candidate: N5 with a shorter slow-histogram memory (0.999 instead
+        // of 0.9993). Tuned on a1/b1 only; EasyTier is validation only.
         (
-            "N5",
+            "N6",
             JitterConfig {
-                histogram_quantile: 0.95,
-                max_delay_ms: 120,
-                ..n0.clone()
+                histogram_slow_forgetting: 0.999,
+                ..n5
             },
         ),
     ]
@@ -1014,6 +1021,15 @@ mod tests {
         assert_eq!(n5.max_delay_ms, 120);
         assert_eq!(n5.histogram_fast_forgetting, 0.99);
         assert_eq!(n5.target_mode, TargetMode::Histogram);
+        let n6 = get("N6");
+        assert_eq!(n6.histogram_slow_forgetting, 0.999);
+        assert_eq!(n6.histogram_quantile, 0.95);
+        assert_eq!(n6.max_delay_ms, 120);
+        assert_eq!(n6.histogram_fast_forgetting, 0.99);
+        assert_eq!(
+            (n6.warmup_packets, n6.warmup_jump_frames, n6.end_grace_ms),
+            (4, 5, 60)
+        );
         // G0 must remain the legacy EWMA default.
         let g0 = get("G0");
         assert_eq!(g0.target_mode, TargetMode::Ewma);

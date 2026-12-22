@@ -31,13 +31,13 @@ struct Args {
 
 fn print_help() {
     println!(
-        "用法: replay_arrivals --trace FILE.arrivals.csv [--preset G0|G2|G3|G4|G5|N0|N2|N3|N4|N5|all]...\n\
+        "用法: replay_arrivals --trace FILE.arrivals.csv [--preset G0|G2|G3|G4|G5|N0|N2|N3|N4|N5|N6|all]...\n\
         \x20      [--config \"target=hist,quantile=0.97,warmup=4,end_grace=60\"]...\n\
          \x20      [--slot N] [--tail-ms 2000] [--phases 0,5,10,15] [--verbose]\n\
          \n\
          把同一份 arrival trace 喂给不同 JitterConfig 的 JitterBuffer（虚拟时钟、无网络）。\n\
-        默认只跑 G0；--preset all 跑 G0/G2/G3/G4/G5/N0/N2/N3/N4/N5\n\
-        （N5 = a1/b1 调参候选：q=0.95、max=120，其余同 N0；未改默认）。\n\
+        默认只跑 G0；--preset all 跑 G0/G2/G3/G4/G5/N0/N2/N3/N4/N5/N6\n\
+        （N5 = a1/b1 调参候选：q=0.95、max=120；N6 = N5 + slow=0.999；均未改默认）。\n\
          G1 是播放环水位组，不改 JitterConfig，不能用本工具判定（见计划）。"
     );
 }
