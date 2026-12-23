@@ -23,9 +23,9 @@
 //! quantise jitter estimation to the ticker cadence and break the adaptive
 //! playout delay.
 
-use crate::arrival_dump::ArrivalDumpHandle;
+use crate::arrival_dump::{ArrivalDumpHandle, ArrivalSink};
 use crate::codec::{FRAME_SAMPLES, VoiceEncoder};
-use crate::dump::{DumpCounters, DumpHandle};
+use crate::dump::{DumpCounters, DumpHandle, DumpSink};
 use crate::events::{
     JitterEvent, JitterEventConfig, JitterEventDetector, JitterEventKind, JitterSample,
     format_jitter_event,
@@ -36,12 +36,14 @@ use crate::wallclock::{format_unix_ms_utc, now_unix_ms};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use ycall_core::{Command, Connection, Identity};
+use ycall_core::{
+    Command, Connection, Identity, ReconnectPolicy, ReconnectStatus, Status, VoiceEndpoint,
+};
 
 /// Default capacity of the bounded receive → ticker queue (frames of 20 ms).
 pub const DEFAULT_RECV_QUEUE_FRAMES: usize = 64;
@@ -82,6 +84,9 @@ pub enum CallPhase {
     Live = 3,
     Stopped = 4,
     Failed = 5,
+    /// Control or UDP media was lost; audio devices stay open, sending is
+    /// paused and playback emits silence while the session is rebuilt.
+    Reconnecting = 6,
 }
 
 impl CallPhase {
@@ -93,6 +98,7 @@ impl CallPhase {
             3 => Self::Live,
             4 => Self::Stopped,
             5 => Self::Failed,
+            6 => Self::Reconnecting,
             _ => Self::Failed,
         }
     }
@@ -105,6 +111,7 @@ impl CallPhase {
             Self::Live => "Live",
             Self::Stopped => "Stopped",
             Self::Failed => "Failed",
+            Self::Reconnecting => "Reconnecting",
         }
     }
 }
@@ -203,6 +210,16 @@ impl CallState {
     /// `Handshaking → Live` (handshake + controls + audio + threads ready).
     pub fn session_ready(&self) -> bool {
         self.transition(CallPhase::Handshaking, CallPhase::Live)
+    }
+
+    /// `Live → Reconnecting` when control or UDP media is lost.
+    pub fn reconnect(&self) -> bool {
+        self.transition(CallPhase::Live, CallPhase::Reconnecting)
+    }
+
+    /// `Reconnecting → Live` after a fresh UDP/Noise session is established.
+    pub fn recovered(&self) -> bool {
+        self.transition(CallPhase::Reconnecting, CallPhase::Live)
     }
 
     /// Any active phase → Failed.
@@ -482,6 +499,13 @@ impl SendScheduler {
             (Vec::new(), 0)
         }
     }
+
+    /// During a reconnect drop retained pre-roll so audio captured while there
+    /// was no media session is not flushed into the next session.
+    fn discard_for_reconnect(&mut self) {
+        self.sending = false;
+        self.pre_roll.clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +708,14 @@ impl PlaybackPump {
         }
     }
 
+    /// Discard the old session's receive backlog/decoder/jitter state while
+    /// keeping the audio device, playback ring and ticker running.
+    fn reset(&mut self, mixer_config: MixerConfig) {
+        self.mixer = Mixer::with_config(mixer_config);
+        while self.frame_rx.try_recv().is_ok() {}
+        self.jitter_buffered_packets_max = 0;
+    }
+
     /// Drain the queues, then produce this tick's 20 ms frame.
     ///
     /// `now` is only the playout clock for `Mixer::tick`. Incoming frames are
@@ -765,6 +797,8 @@ pub struct CallConfig {
     /// queue. The file contains real voice payloads: keep it under `_smoke/`
     /// (gitignored via `*.arrivals.csv`).
     pub dump_arrivals: Option<PathBuf>,
+    /// Control/UDP reconnect thresholds and retry policy (6a).
+    pub reconnect: ReconnectPolicy,
 }
 
 impl Default for CallConfig {
@@ -780,6 +814,7 @@ impl Default for CallConfig {
             dump_sent: None,
             dump_mix: None,
             dump_arrivals: None,
+            reconnect: ReconnectPolicy::default(),
         }
     }
 }
@@ -872,6 +907,18 @@ pub struct CallStats {
     pub recv_frames: u64,
     pub recv_queue_dropped: u64,
     pub recv_errors: u64,
+    /// Age of the newest authenticated downlink packet/PONG while Live.
+    pub downlink_silence_ms: u64,
+    /// Progress while `phase == Reconnecting`; None otherwise.
+    pub reconnect: Option<ReconnectStatus>,
+    pub reconnect_attempts: u64,
+    pub reconnect_successes: u64,
+    pub reconnect_giveups: u64,
+    pub reconnect_total_ms: u64,
+    /// Successful UDP/Noise session rebuilds (media-only or after control loss).
+    pub media_rehandshakes: u64,
+    /// Captured frames counted while the call was Reconnecting.
+    pub reconnect_skipped_frames: u64,
     pub jitter_target_delay_ms: Option<u32>,
     pub jitter_buffered_packets: usize,
     pub jitter_buffered_packets_max: usize,
@@ -946,6 +993,18 @@ struct CallShared {
     recv_frames: AtomicU64,
     recv_queue_dropped: AtomicU64,
     recv_errors: AtomicU64,
+    /// Incremented by receive/send tasks on a real UDP IO fault.
+    media_faults: AtomicU64,
+    downlink_silence_ms: AtomicU64,
+    /// Incremented when the playback pump must discard old-session audio.
+    media_reset_seq: AtomicU64,
+    reconnect: Mutex<Option<ReconnectStatus>>,
+    reconnect_attempts: AtomicU64,
+    reconnect_successes: AtomicU64,
+    reconnect_giveups: AtomicU64,
+    reconnect_total_ms: AtomicU64,
+    media_rehandshakes: AtomicU64,
+    reconnect_skipped_frames: AtomicU64,
     vad_suppressed_frames: AtomicU64,
     ptt_released_frames: AtomicU64,
     pre_roll_flushed_frames: AtomicU64,
@@ -987,6 +1046,16 @@ impl CallShared {
             recv_frames: AtomicU64::new(0),
             recv_queue_dropped: AtomicU64::new(0),
             recv_errors: AtomicU64::new(0),
+            media_faults: AtomicU64::new(0),
+            downlink_silence_ms: AtomicU64::new(0),
+            media_reset_seq: AtomicU64::new(0),
+            reconnect: Mutex::new(None),
+            reconnect_attempts: AtomicU64::new(0),
+            reconnect_successes: AtomicU64::new(0),
+            reconnect_giveups: AtomicU64::new(0),
+            reconnect_total_ms: AtomicU64::new(0),
+            media_rehandshakes: AtomicU64::new(0),
+            reconnect_skipped_frames: AtomicU64::new(0),
             vad_suppressed_frames: AtomicU64::new(0),
             ptt_released_frames: AtomicU64::new(0),
             pre_roll_flushed_frames: AtomicU64::new(0),
@@ -1010,6 +1079,22 @@ impl CallShared {
         if let Ok(mut slot) = self.rtt.lock() {
             *slot = Some(tracker);
         }
+    }
+
+    fn clear_rtt_tracker(&self) {
+        if let Ok(mut slot) = self.rtt.lock() {
+            *slot = None;
+        }
+    }
+
+    fn set_reconnect(&self, reconnect: Option<ReconnectStatus>) {
+        if let Ok(mut slot) = self.reconnect.lock() {
+            *slot = reconnect;
+        }
+    }
+
+    fn reconnect_snapshot(&self) -> Option<ReconnectStatus> {
+        self.reconnect.lock().ok().and_then(|guard| guard.clone())
     }
 
     fn rtt_snapshot(&self) -> Option<RttStats> {
@@ -1251,6 +1336,14 @@ impl VoiceCall {
             recv_frames: shared.recv_frames.load(Ordering::Relaxed),
             recv_queue_dropped: shared.recv_queue_dropped.load(Ordering::Relaxed),
             recv_errors: shared.recv_errors.load(Ordering::Relaxed),
+            downlink_silence_ms: shared.downlink_silence_ms.load(Ordering::Relaxed),
+            reconnect: shared.reconnect_snapshot(),
+            reconnect_attempts: shared.reconnect_attempts.load(Ordering::Relaxed),
+            reconnect_successes: shared.reconnect_successes.load(Ordering::Relaxed),
+            reconnect_giveups: shared.reconnect_giveups.load(Ordering::Relaxed),
+            reconnect_total_ms: shared.reconnect_total_ms.load(Ordering::Relaxed),
+            media_rehandshakes: shared.media_rehandshakes.load(Ordering::Relaxed),
+            reconnect_skipped_frames: shared.reconnect_skipped_frames.load(Ordering::Relaxed),
             jitter_target_delay_ms: snapshot.jitter_target_delay_ms,
             jitter_buffered_packets: snapshot.jitter_buffered_packets,
             jitter_buffered_packets_max: snapshot.jitter_buffered_packets_max,
@@ -1465,6 +1558,240 @@ fn emit_jitter_event(shared: &CallShared, event: &JitterEvent) {
     println!("{}", format_jitter_event(event, rtt_last_ms));
 }
 
+enum LiveExit {
+    Stop,
+    ControlLost(String),
+    MediaLost(String),
+    Terminal(String),
+}
+
+struct MediaTasks {
+    recv: tokio::task::JoinHandle<()>,
+    probe: tokio::task::JoinHandle<()>,
+}
+
+impl MediaTasks {
+    fn spawn(
+        shared: &Arc<CallShared>,
+        session: &Arc<VoiceSession>,
+        frame_tx: SyncSender<(AudioFrame, Instant)>,
+        dump_arrivals: Option<ArrivalSink>,
+    ) -> Self {
+        let recv_shared = shared.clone();
+        let recv_session = session.clone();
+        let mut recv_stop = shared.stop_receiver();
+        let recv = tokio::spawn(async move {
+            let mut arrival_origin: Option<Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = wait_for_stop(&mut recv_stop) => break,
+                    result = recv_session.recv() => match result {
+                        Ok(frame) => {
+                            let arrival = Instant::now();
+                            recv_shared.recv_frames.fetch_add(1, Ordering::Relaxed);
+                            if let Some(sink) = &dump_arrivals {
+                                let origin = *arrival_origin.get_or_insert(arrival);
+                                sink.arrival(
+                                    arrival.saturating_duration_since(origin).as_micros() as u64,
+                                    &frame,
+                                );
+                            }
+                            if frame_tx.try_send((frame, arrival)).is_err() {
+                                recv_shared.recv_queue_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            recv_shared.recv_errors.fetch_add(1, Ordering::Relaxed);
+                            recv_shared.media_faults.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let probe_session = session.clone();
+        let mut probe_stop = shared.stop_receiver();
+        let probe = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(RTT_PROBE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = wait_for_stop(&mut probe_stop) => break,
+                    _ = interval.tick() => {
+                        let _ = probe_session.send_rtt_probe().await;
+                    }
+                }
+            }
+        });
+        Self { recv, probe }
+    }
+
+    async fn stop(self) {
+        self.recv.abort();
+        self.probe.abort();
+        let _ = self.recv.await;
+        let _ = self.probe.await;
+    }
+}
+
+fn spawn_send_task(
+    shared: Arc<CallShared>,
+    audio: Arc<dyn CallAudio>,
+    send_slot: Arc<Mutex<Option<Arc<VoiceSession>>>>,
+    dump_sent: Option<DumpSink>,
+    vad_config: VadConfig,
+    ptt_release_delay_ms: u32,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut encoder = match VoiceEncoder::new() {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                shared.fail(&format!("无法创建 Opus 编码器：{error}"));
+                return;
+            }
+        };
+        let mut scheduler = SendScheduler::new(vad_config.pre_roll_frames);
+        let mut vad = VadGate::new(vad_config);
+        let mut ptt = PttGate::new(ptt_release_delay_ms);
+        let mut rms_meter = RmsMeter::new();
+        let mut last_ptt_mode = shared.state.is_ptt_mode();
+        loop {
+            if shared.is_stopping() {
+                break;
+            }
+            if let Some(frame) = audio.try_recv_capture() {
+                shared.capture_frames.fetch_add(1, Ordering::Relaxed);
+                let rms = frame_rms(&frame);
+                let max_rms_1s = rms_meter.push(rms);
+                shared
+                    .current_input_rms
+                    .store(u32::from(rms), Ordering::Relaxed);
+                shared
+                    .max_input_rms_1s
+                    .store(u32::from(max_rms_1s), Ordering::Relaxed);
+
+                let ptt_mode = shared.state.is_ptt_mode();
+                if ptt_mode != last_ptt_mode {
+                    vad.reset();
+                    ptt.reset();
+                    last_ptt_mode = ptt_mode;
+                }
+                let content_gate = if ptt_mode {
+                    ptt.update(shared.state.is_ptt_pressed())
+                } else {
+                    vad.update(rms)
+                };
+                let allowed = shared.state.audio_send_enabled();
+                let emit = send_allowed(&shared.state, content_gate);
+                let (frames, pre_roll_flushed) = scheduler.push(frame, emit);
+                if shared.state.phase() == CallPhase::Reconnecting {
+                    scheduler.discard_for_reconnect();
+                }
+                if pre_roll_flushed > 0 {
+                    shared
+                        .pre_roll_flushed_frames
+                        .fetch_add(pre_roll_flushed as u64, Ordering::Relaxed);
+                }
+                if !allowed {
+                    if shared.state.phase() == CallPhase::Reconnecting {
+                        shared
+                            .reconnect_skipped_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        shared.muted_skipped_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if !content_gate {
+                    if ptt_mode {
+                        shared.ptt_released_frames.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        shared.vad_suppressed_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                for outgoing in frames {
+                    if let Some(sink) = &dump_sent {
+                        sink.sent(outgoing.index, &outgoing.pcm);
+                    }
+                    match encoder.encode(&outgoing.pcm) {
+                        Ok(packet) => {
+                            let session = send_slot
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .clone();
+                            match session {
+                                Some(session) => {
+                                    match session
+                                        .send_audio(outgoing.seq, outgoing.ts, &packet)
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            shared.sent_frames.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(_) => {
+                                            shared.send_errors.fetch_add(1, Ordering::Relaxed);
+                                            shared.media_faults.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    shared
+                                        .reconnect_skipped_frames
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            shared.encode_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else {
+                tokio::time::sleep(CAPTURE_POLL).await;
+            }
+        }
+    })
+}
+
+fn poll_control(
+    connection: &Connection,
+    last_revision: &mut u64,
+    last_status: &mut Status,
+    latest_slots: &mut Vec<u8>,
+) -> bool {
+    let Some(status) = connection.status_since(*last_revision) else {
+        return false;
+    };
+    *last_revision = status.revision;
+    if let Some(snapshot) = &status.snapshot {
+        *latest_slots = slots_from_snapshot(snapshot);
+    }
+    *last_status = status;
+    true
+}
+
+fn print_reconnect_start(reason: &str, policy: &ReconnectPolicy) {
+    println!(
+        "[{}] reconnect_start: 连接中断（{reason}）；开始自动重连（总预算 {:.0} s）",
+        format_unix_ms_utc(now_unix_ms()),
+        policy.total_timeout_ms as f64 / 1000.0,
+    );
+}
+
+fn print_reconnect_ok(attempt: u32, elapsed: Duration) {
+    println!(
+        "[{}] reconnect_ok: 通话已恢复（第 {attempt} 次，中断 {:.1} s）",
+        format_unix_ms_utc(now_unix_ms()),
+        elapsed.as_secs_f64(),
+    );
+}
+
+fn print_reconnect_giveup(attempt: u32, elapsed: Duration, reason: &str) {
+    println!(
+        "[{}] reconnect_giveup: 重连放弃（已 {:.1} s，共 {attempt} 次）：{reason}",
+        format_unix_ms_utc(now_unix_ms()),
+        elapsed.as_secs_f64(),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn supervise_async<A, F>(
     shared: Arc<CallShared>,
@@ -1489,31 +1816,44 @@ where
             shared.state.phase().name()
         ));
     }
+    let policy = config.reconnect;
+    if let Err(error) = policy.validate() {
+        return Err(format!("重连参数无效：{error}"));
+    }
     let mut stop_rx = shared.stop_receiver();
     let mut last_revision = 0u64;
     let (slot_tx, slot_rx) = sync_channel::<Vec<u8>>(SLOT_QUEUE_FRAMES);
     let mut latest_slots: Vec<u8> = Vec::new();
     let mut slots_unsent = false;
+    let mut last_status = Status::default();
+    let mut control_generation = 0u64;
+    let _ = poll_control(
+        &connection,
+        &mut last_revision,
+        &mut last_status,
+        &mut latest_slots,
+    );
 
-    // ---- 1. Wait for the Connection's VoiceEndpoint event. ----------------
+    // ---- 1. Wait for the first Connection VoiceEndpoint. -------------------
     let mut endpoint = None;
     let mut server_id = String::new();
     while endpoint.is_none() {
         if shared.is_stopping() {
             return Ok(());
         }
-        if let Some(status) = connection.status_since(last_revision) {
-            last_revision = status.revision;
-            if status.phase == "disconnected" {
-                return Err(format!("控制连接已断开：{}", status.message));
-            }
-            if let Some(snapshot) = &status.snapshot {
-                latest_slots = slots_from_snapshot(snapshot);
-            }
-            if let Some(remote) = &status.voice_endpoint {
-                server_id = status.server_id.clone();
-                endpoint = Some(remote.clone());
-            }
+        let _ = poll_control(
+            &connection,
+            &mut last_revision,
+            &mut last_status,
+            &mut latest_slots,
+        );
+        control_generation = last_status.generation;
+        if last_status.phase == "disconnected" {
+            return Err(format!("控制连接已断开：{}", last_status.message));
+        }
+        if let Some(remote) = &last_status.voice_endpoint {
+            server_id = last_status.server_id.clone();
+            endpoint = Some(remote.clone());
         }
         if endpoint.is_none() {
             tokio::select! {
@@ -1523,6 +1863,7 @@ where
         }
     }
     let endpoint = endpoint.expect("endpoint set above");
+    let mut current_endpoint = endpoint.clone();
     if !shared.state.endpoint_received() {
         return Err(format!(
             "VoiceCall 状态异常：收到语音端点时处于 {}",
@@ -1530,7 +1871,7 @@ where
         ));
     }
 
-    // ---- 2. Noise handshake. ---------------------------------------------
+    // ---- 2. Initial Noise handshake. ---------------------------------------
     let session = tokio::select! {
         _ = wait_for_stop(&mut stop_rx) => return Ok(()),
         result = VoiceSession::connect(&endpoint, &identity, &server_id) => {
@@ -1556,22 +1897,34 @@ where
     let ptt_release_delay_ms = config.ptt_release_delay_ms;
     let device_stall_timeout = config.device_stall_timeout;
     let device_stall_grace = config.device_stall_grace;
+    let ticker_mixer_config = config.mixer.clone();
     let (frame_tx, frame_rx) =
         sync_channel::<(AudioFrame, Instant)>(config.recv_queue_frames.max(1));
-    let mut pump = PlaybackPump::new(config.mixer, frame_rx, slot_rx);
+    let mut pump = PlaybackPump::new(config.mixer.clone(), frame_rx, slot_rx);
     let _ = slot_tx.try_send(latest_slots.clone());
 
-    // ---- 5. Playback ticker (owns the Mixer; water-level driven). ---------
+    // ---- 5. Persistent playback ticker (owns the Mixer). ------------------
     let ticker_shared = shared.clone();
     let ticker_audio = audio.clone();
     let mut dump_mix_tick: u64 = 0;
+    let mut ticker_reset_seq: u64 = 0;
     let ticker = audio
         .spawn_ticker(Box::new(move || {
             if ticker_shared.is_stopping() {
                 return None;
             }
+            let reset_seq = ticker_shared.media_reset_seq.load(Ordering::Acquire);
+            if reset_seq != ticker_reset_seq {
+                pump.reset(ticker_mixer_config.clone());
+                ticker_reset_seq = reset_seq;
+            }
             let deafened = ticker_shared.state.is_deafened();
-            let frame = pump.tick(Instant::now(), deafened);
+            let reconnecting = ticker_shared.state.phase() == CallPhase::Reconnecting;
+            let frame = if reconnecting {
+                [0i16; FRAME_SAMPLES]
+            } else {
+                pump.tick(Instant::now(), deafened)
+            };
             if let Some(sink) = &dump_mix_sink {
                 sink.mix(dump_mix_tick, &frame);
             }
@@ -1589,172 +1942,29 @@ where
         ));
     }
 
-    // ---- 6. Receive task: recv → (AudioFrame, arrival Instant) → queue. ---
-    let recv_shared = shared.clone();
-    let recv_session = session.clone();
-    let recv_arrivals = dump_arrivals_sink.clone();
-    let mut recv_stop = shared.stop_receiver();
-    let recv_task = tokio::spawn(async move {
-        let mut arrival_origin: Option<Instant> = None;
-        loop {
-            tokio::select! {
-                _ = wait_for_stop(&mut recv_stop) => break,
-                result = recv_session.recv() => match result {
-                    Ok(frame) => {
-                        // Stamp the arrival time immediately after recv()
-                        // returns. The ticker passes this Instant unchanged to
-                        // Mixer::push, so jitter estimation sees true arrival
-                        // spacing rather than ticker-quantised times.
-                        let arrival = Instant::now();
-                        recv_shared.recv_frames.fetch_add(1, Ordering::Relaxed);
-                        // Record the arrival trace row BEFORE the bounded
-                        // receive queue: a full queue drops the audio frame
-                        // for playback, but the trace stays complete.
-                        if let Some(sink) = &recv_arrivals {
-                            let origin = *arrival_origin.get_or_insert(arrival);
-                            sink.arrival(
-                                arrival.saturating_duration_since(origin).as_micros() as u64,
-                                &frame,
-                            );
-                        }
-                        if frame_tx.try_send((frame, arrival)).is_err() {
-                            // Never block recv on a full queue: dropping the
-                            // frame (and counting it) keeps PONG/READY drained.
-                            recv_shared.recv_queue_dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Err(error) => {
-                        recv_shared.recv_errors.fetch_add(1, Ordering::Relaxed);
-                        recv_shared.fail(&format!("语音接收失败：{error}"));
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    // ---- 6. Persistent send task (preserves encoder + seq/ts across
+    // reconnect) and swappable session slot. --------------------------------
+    let send_slot: Arc<Mutex<Option<Arc<VoiceSession>>>> =
+        Arc::new(Mutex::new(Some(session.clone())));
+    let send_task = spawn_send_task(
+        shared.clone(),
+        audio.clone(),
+        send_slot.clone(),
+        dump_sent_sink.clone(),
+        vad_config,
+        ptt_release_delay_ms,
+    );
 
-    // ---- 6b. RTT probe task: one encrypted PING per second. ---------------
-    // The server echoes the 9-byte body (type changed to PONG); recv() feeds
-    // the token back into the tracker. Keepalive PING/PONG (token 0) is left
-    // completely untouched.
-    let probe_session = session.clone();
-    let mut probe_stop = shared.stop_receiver();
-    let probe_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(RTT_PROBE_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = wait_for_stop(&mut probe_stop) => break,
-                _ = interval.tick() => {
-                    let _ = probe_session.send_rtt_probe().await;
-                }
-            }
-        }
-    });
-
-    // ---- 7. Send task: capture queue cadence → encode → send_audio. ------
-    let send_shared = shared.clone();
-    let send_session = session.clone();
-    let send_audio = audio.clone();
-    let send_task = tokio::spawn(async move {
-        let mut encoder = match VoiceEncoder::new() {
-            Ok(encoder) => encoder,
-            Err(error) => {
-                send_shared.fail(&format!("无法创建 Opus 编码器：{error}"));
-                return;
-            }
-        };
-        let mut scheduler = SendScheduler::new(vad_config.pre_roll_frames);
-        let mut vad = VadGate::new(vad_config);
-        let mut ptt = PttGate::new(ptt_release_delay_ms);
-        let mut rms_meter = RmsMeter::new();
-        let mut last_ptt_mode = send_shared.state.is_ptt_mode();
-        loop {
-            if send_shared.is_stopping() {
-                break;
-            }
-            if let Some(frame) = send_audio.try_recv_capture() {
-                send_shared.capture_frames.fetch_add(1, Ordering::Relaxed);
-                // RMS statistics are computed for every captured frame (also
-                // while muted / gate closed) so --vad-threshold can be tuned.
-                let rms = frame_rms(&frame);
-                let max_rms_1s = rms_meter.push(rms);
-                send_shared
-                    .current_input_rms
-                    .store(u32::from(rms), Ordering::Relaxed);
-                send_shared
-                    .max_input_rms_1s
-                    .store(u32::from(max_rms_1s), Ordering::Relaxed);
-
-                let ptt_mode = send_shared.state.is_ptt_mode();
-                if ptt_mode != last_ptt_mode {
-                    // Mode switch: drop stale gate/hangover state.
-                    vad.reset();
-                    ptt.reset();
-                    last_ptt_mode = ptt_mode;
-                }
-                let content_gate = if ptt_mode {
-                    ptt.update(send_shared.state.is_ptt_pressed())
-                } else {
-                    vad.update(rms)
-                };
-                let allowed = send_shared.state.audio_send_enabled();
-                let emit = send_allowed(&send_shared.state, content_gate);
-                let (frames, pre_roll_flushed) = scheduler.push(frame, emit);
-                if pre_roll_flushed > 0 {
-                    send_shared
-                        .pre_roll_flushed_frames
-                        .fetch_add(pre_roll_flushed as u64, Ordering::Relaxed);
-                }
-                if !allowed {
-                    // Muted (or not Live): drain the capture queue, advance the
-                    // capture clock via the scheduler, but send nothing.
-                    send_shared
-                        .muted_skipped_frames
-                        .fetch_add(1, Ordering::Relaxed);
-                } else if !content_gate {
-                    if ptt_mode {
-                        send_shared
-                            .ptt_released_frames
-                            .fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        send_shared
-                            .vad_suppressed_frames
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                for outgoing in frames {
-                    if let Some(sink) = &dump_sent_sink {
-                        sink.sent(outgoing.index, &outgoing.pcm);
-                    }
-                    match encoder.encode(&outgoing.pcm) {
-                        Ok(packet) => {
-                            match send_session
-                                .send_audio(outgoing.seq, outgoing.ts, &packet)
-                                .await
-                            {
-                                Ok(()) => {
-                                    send_shared.sent_frames.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(_) => {
-                                    send_shared.send_errors.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            send_shared.encode_errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            } else {
-                tokio::time::sleep(CAPTURE_POLL).await;
-            }
-        }
-    });
-
-    // ---- 8. Monitor Connection, stream errors & callbacks while Live. ------
-    // The no-callback watchdog is disabled during the startup grace period.
-    let live_since = Instant::now();
+    let mut media = Some(MediaTasks::spawn(
+        &shared,
+        &session,
+        frame_tx.clone(),
+        dump_arrivals_sink.clone(),
+    ));
+    let mut live_session = Some(session.clone());
+    drop(session);
+    let mut live_since = Instant::now();
+    let mut media_live_since = Instant::now();
     let mut last_stream_error_count = 0usize;
     let mut last_stream_error_dropped = 0u32;
     let mut jitter_events = JitterEventDetector::new(JitterEventConfig::default());
@@ -1763,144 +1973,438 @@ where
     let mut last_output_callbacks = initial_audio_stats.output_callbacks;
     let mut last_input_change = live_since;
     let mut last_output_change = live_since;
-    let outcome: Result<(), String> = loop {
-        tokio::select! {
-            _ = wait_for_stop(&mut stop_rx) => break Ok(()),
-            _ = tokio::time::sleep(CONNECTION_POLL) => {
-                let now = Instant::now();
-                let audio_stats = audio.stats();
-                // Keep the per-kind counters current even on the iteration
-                // that fails the call (CallStats reads these atomics).
-                shared
-                    .stream_errors
-                    .store(audio_stats.stream_errors, Ordering::Relaxed);
-                shared
-                    .stream_errors_xrun
-                    .store(audio_stats.stream_errors_xrun, Ordering::Relaxed);
-                shared
-                    .stream_errors_device_changed
-                    .store(audio_stats.stream_errors_device_changed, Ordering::Relaxed);
-                shared
-                    .stream_errors_other
-                    .store(audio_stats.stream_errors_other, Ordering::Relaxed);
-                let live_elapsed_ms = now.saturating_duration_since(live_since).as_millis() as u64;
-                let rtt_last_ms = shared.rtt_report_ms();
+    let mut last_media_faults = shared.media_faults.load(Ordering::Relaxed);
 
-                // --- stream errors from the cpal error callbacks -----------
-                // Xrun / DeviceChanged are benign (5a real runs always show one
-                // startup input Xrun); every other kind fails the call with the
-                // reported reason. Every new event is printed once with its
-                // UTC occurrence time and the latest RTT sample first.
-                let stream_errors = audio.stream_error_events();
-                if stream_errors.len() > last_stream_error_count {
-                    let mut fatal = None;
-                    for error in &stream_errors[last_stream_error_count..] {
+    let outcome: Result<(), String> = 'call: loop {
+        let exit = loop {
+            tokio::select! {
+                _ = wait_for_stop(&mut stop_rx) => break LiveExit::Stop,
+                _ = tokio::time::sleep(CONNECTION_POLL) => {
+                    let now = Instant::now();
+                    let audio_stats = audio.stats();
+                    shared.stream_errors.store(audio_stats.stream_errors, Ordering::Relaxed);
+                    shared.stream_errors_xrun.store(audio_stats.stream_errors_xrun, Ordering::Relaxed);
+                    shared.stream_errors_device_changed.store(audio_stats.stream_errors_device_changed, Ordering::Relaxed);
+                    shared.stream_errors_other.store(audio_stats.stream_errors_other, Ordering::Relaxed);
+                    let live_elapsed_ms = now.saturating_duration_since(live_since).as_millis() as u64;
+                    let rtt_last_ms = shared.rtt_report_ms();
+
+                    let stream_errors = audio.stream_error_events();
+                    if stream_errors.len() > last_stream_error_count {
+                        let mut fatal = None;
+                        for error in &stream_errors[last_stream_error_count..] {
+                            println!(
+                                "{}",
+                                format_stream_error_event(
+                                    error,
+                                    &audio_stats,
+                                    rtt_last_ms,
+                                    live_elapsed_ms
+                                )
+                            );
+                            if is_fatal_stream_error(error.kind) && fatal.is_none() {
+                                let detail = match &error.message {
+                                    Some(message) if !message.is_empty() => format!("：{message}"),
+                                    _ => String::new(),
+                                };
+                                fatal = Some(format!(
+                                    "音频流出错：{}流 {}{}",
+                                    error.stream, error.kind, detail
+                                ));
+                            }
+                        }
+                        last_stream_error_count = stream_errors.len();
+                        if let Some(reason) = fatal {
+                            break LiveExit::Terminal(reason);
+                        }
+                    }
+                    if audio_stats.stream_error_events_dropped > last_stream_error_dropped {
+                        let added = audio_stats.stream_error_events_dropped - last_stream_error_dropped;
+                        last_stream_error_dropped = audio_stats.stream_error_events_dropped;
                         println!(
-                            "{}",
-                            format_stream_error_event(
-                                error,
-                                &audio_stats,
-                                rtt_last_ms,
-                                live_elapsed_ms
-                            )
+                            "[{}] stream_error: 事件日志溢出 {} 条（按种类计数仍完整）",
+                            format_unix_ms_utc(now_unix_ms()),
+                            added
                         );
-                        if is_fatal_stream_error(error.kind) && fatal.is_none() {
-                            let detail = match &error.message {
-                                Some(message) if !message.is_empty() => format!("：{message}"),
-                                _ => String::new(),
-                            };
-                            fatal = Some(format!(
-                                "音频流出错：{}流 {}{}",
-                                error.stream, error.kind, detail
+                    }
+
+                    let snapshot = shared.snapshot();
+                    let jitter_sample = JitterSample {
+                        now,
+                        wall_unix_ms: now_unix_ms(),
+                        live_elapsed_ms,
+                        buffered: snapshot.jitter_buffered_packets_max_speaker,
+                        late: snapshot.mixer_totals.late,
+                        overflow: snapshot.mixer_totals.overflow_dropped,
+                    };
+                    for event in jitter_events.observe(&jitter_sample) {
+                        emit_jitter_event(&shared, &event);
+                    }
+
+                    if audio_stats.input_callbacks != last_input_callbacks {
+                        last_input_callbacks = audio_stats.input_callbacks;
+                        last_input_change = now;
+                    }
+                    if audio_stats.output_callbacks != last_output_callbacks {
+                        last_output_callbacks = audio_stats.output_callbacks;
+                        last_output_change = now;
+                    }
+                    if now.saturating_duration_since(live_since) >= device_stall_grace {
+                        if now.saturating_duration_since(last_output_change) > device_stall_timeout {
+                            break LiveExit::Terminal(format!(
+                                "音频流出错：输出流 {:.1} 秒没有回调（设备可能已拔出）",
+                                device_stall_timeout.as_secs_f32()
+                            ));
+                        }
+                        if now.saturating_duration_since(last_input_change) > device_stall_timeout {
+                            break LiveExit::Terminal(format!(
+                                "音频流出错：输入流 {:.1} 秒没有回调（设备可能已拔出）",
+                                device_stall_timeout.as_secs_f32()
                             ));
                         }
                     }
-                    last_stream_error_count = stream_errors.len();
-                    if let Some(reason) = fatal {
-                        break Err(reason);
+
+                    let faults = shared.media_faults.load(Ordering::Relaxed);
+                    if faults != last_media_faults {
+                        break LiveExit::MediaLost("语音 UDP IO 错误".into());
                     }
-                }
-                if audio_stats.stream_error_events_dropped > last_stream_error_dropped {
-                    let added =
-                        audio_stats.stream_error_events_dropped - last_stream_error_dropped;
-                    last_stream_error_dropped = audio_stats.stream_error_events_dropped;
-                    println!(
-                        "[{}] stream_error: 事件日志溢出 {} 条（按种类计数仍完整）",
-                        format_unix_ms_utc(now_unix_ms()),
-                        added
+
+                    let changed = poll_control(
+                        &connection,
+                        &mut last_revision,
+                        &mut last_status,
+                        &mut latest_slots,
                     );
-                }
-                // --- jitter-buffer events: high water & late/overflow burst --
-                // `buffered` is the per-speaker maximum (fall back to the sum
-                // only if a backend has no per-speaker data).
-                let snapshot = shared.snapshot();
-                let jitter_sample = JitterSample {
-                    now,
-                    wall_unix_ms: now_unix_ms(),
-                    live_elapsed_ms,
-                    buffered: snapshot.jitter_buffered_packets_max_speaker,
-                    late: snapshot.mixer_totals.late,
-                    overflow: snapshot.mixer_totals.overflow_dropped,
-                };
-                for event in jitter_events.observe(&jitter_sample) {
-                    emit_jitter_event(&shared, &event);
-                }
-                // --- no-callback watchdog (3 s startup grace by default) ---
-                if audio_stats.input_callbacks != last_input_callbacks {
-                    last_input_callbacks = audio_stats.input_callbacks;
-                    last_input_change = now;
-                }
-                if audio_stats.output_callbacks != last_output_callbacks {
-                    last_output_callbacks = audio_stats.output_callbacks;
-                    last_output_change = now;
-                }
-                if now.saturating_duration_since(live_since) >= device_stall_grace {
-                    if now.saturating_duration_since(last_output_change) > device_stall_timeout {
-                        break Err(format!(
-                            "音频流出错：输出流 {:.1} 秒没有回调（设备可能已拔出）",
-                            device_stall_timeout.as_secs_f32()
+                    if changed {
+                        match last_status.phase.as_str() {
+                            "disconnected" => {
+                                break LiveExit::Terminal(format!(
+                                    "控制连接已断开：{}",
+                                    last_status.message
+                                ));
+                            }
+                            "reconnecting" => {
+                                let reason = last_status
+                                    .reconnect
+                                    .as_ref()
+                                    .map(|info| info.reason.clone())
+                                    .filter(|reason| !reason.is_empty())
+                                    .unwrap_or_else(|| "控制连接中断".into());
+                                break LiveExit::ControlLost(reason);
+                            }
+                            "connected" => {
+                                if last_status.generation != control_generation {
+                                    break LiveExit::ControlLost("控制连接已重建".into());
+                                }
+                                if last_status.voice_endpoint.is_none() {
+                                    break LiveExit::Terminal(
+                                        "语音端点已失效（服务器移除了语音会话）".into(),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if changed || slots_unsent {
+                        match slot_tx.try_send(latest_slots.clone()) {
+                            Ok(()) => slots_unsent = false,
+                            Err(_) => slots_unsent = true,
+                        }
+                    }
+
+                    let age_ms = live_session
+                        .as_ref()
+                        .and_then(|session| session.downlink_age_ms())
+                        .unwrap_or_else(|| media_live_since.elapsed().as_millis() as u64);
+                    shared
+                        .downlink_silence_ms
+                        .store(age_ms, Ordering::Relaxed);
+                    if age_ms >= policy.media_timeout_ms {
+                        break LiveExit::MediaLost(format!(
+                            "UDP {:.1} s 无有效下行",
+                            policy.media_timeout_ms as f64 / 1000.0
                         ));
-                    }
-                    if now.saturating_duration_since(last_input_change) > device_stall_timeout {
-                        break Err(format!(
-                            "音频流出错：输入流 {:.1} 秒没有回调（设备可能已拔出）",
-                            device_stall_timeout.as_secs_f32()
-                        ));
-                    }
-                }
-                // --- Connection: disconnect / endpoint lost / snapshots ----
-                let mut changed = false;
-                if let Some(status) = connection.status_since(last_revision) {
-                    last_revision = status.revision;
-                    if status.phase == "disconnected" {
-                        break Err(format!("控制连接已断开：{}", status.message));
-                    }
-                    if status.voice_endpoint.is_none() {
-                        break Err("语音端点已失效（服务器移除了语音会话）".to_owned());
-                    }
-                    if let Some(snapshot) = &status.snapshot {
-                        latest_slots = slots_from_snapshot(snapshot);
-                        changed = true;
-                    }
-                }
-                if changed || slots_unsent {
-                    match slot_tx.try_send(latest_slots.clone()) {
-                        Ok(()) => slots_unsent = false,
-                        Err(_) => slots_unsent = true,
                     }
                 }
             }
+        };
+
+        let (control_lost, reason) = match exit {
+            LiveExit::Stop => break 'call Ok(()),
+            LiveExit::Terminal(reason) => break 'call Err(reason),
+            LiveExit::ControlLost(reason) => (true, reason),
+            LiveExit::MediaLost(reason) => (false, reason),
+        };
+
+        // ---- 7. Reconnect: control (auto in Connection) and/or UDP media. ---
+        if !shared.state.reconnect() {
+            if shared.is_stopping() {
+                break 'call Ok(());
+            }
+            break 'call Err("VoiceCall 状态异常：无法进入 Reconnecting".into());
         }
+        let reconnect_started = Instant::now();
+        let total = Duration::from_millis(policy.total_timeout_ms);
+        shared.clear_rtt_tracker();
+        shared.downlink_silence_ms.store(0, Ordering::Relaxed);
+        shared.media_reset_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut slot) = send_slot.lock() {
+            *slot = None;
+        }
+        if let Some(tasks) = media.take() {
+            tasks.stop().await;
+        }
+        let _ = live_session.take();
+        print_reconnect_start(&reason, &policy);
+        let old_voice_id = current_endpoint.voice.clone();
+        let mut media_attempt: u32 = 1;
+        let mut control_attempt_seen: u32 = 0;
+        let mut next_attempt_at = if control_lost {
+            Instant::now()
+        } else {
+            reconnect_started + Duration::from_millis(policy.delay_ms(1))
+        };
+        let giveup_reason = reason;
+
+        let recovered: Result<(Arc<VoiceSession>, VoiceEndpoint, u32), String> = loop {
+            if shared.is_stopping() {
+                break 'call Ok(());
+            }
+            let elapsed = reconnect_started.elapsed();
+            if elapsed >= total {
+                let attempts = media_attempt.max(control_attempt_seen);
+                shared.reconnect_giveups.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .reconnect_total_ms
+                    .fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+                shared.set_reconnect(None);
+                print_reconnect_giveup(attempts, elapsed, &giveup_reason);
+                break 'call Err(format!(
+                    "重连超时（已 {:.1} s，共 {attempts} 次）：{giveup_reason}",
+                    elapsed.as_secs_f64()
+                ));
+            }
+            shared
+                .downlink_silence_ms
+                .store(elapsed.as_millis() as u64, Ordering::Relaxed);
+            let _ = poll_control(
+                &connection,
+                &mut last_revision,
+                &mut last_status,
+                &mut latest_slots,
+            );
+            if last_status.phase == "disconnected" {
+                let attempts = media_attempt.max(control_attempt_seen);
+                shared.reconnect_giveups.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .reconnect_total_ms
+                    .fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+                shared.set_reconnect(None);
+                let message = format!("控制连接已断开：{}", last_status.message);
+                print_reconnect_giveup(attempts, elapsed, &message);
+                break 'call Err(message);
+            }
+            if last_status.phase == "reconnecting" {
+                let status_attempt = last_status
+                    .reconnect
+                    .as_ref()
+                    .map_or(1, |info| info.attempt.max(1));
+                control_attempt_seen = control_attempt_seen.max(status_attempt);
+                let attempt = media_attempt.max(control_attempt_seen);
+                let next_delay = last_status
+                    .reconnect
+                    .as_ref()
+                    .map_or(0, |info| info.next_delay_ms);
+                shared.set_reconnect(Some(ReconnectStatus {
+                    attempt,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    next_delay_ms: next_delay,
+                    reason: giveup_reason.clone(),
+                }));
+                let wait = (next_attempt_at.saturating_duration_since(Instant::now()))
+                    .min(CONNECTION_POLL);
+                tokio::select! {
+                    _ = wait_for_stop(&mut stop_rx) => break 'call Ok(()),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
+            if last_status.phase != "connected" {
+                tokio::select! {
+                    _ = wait_for_stop(&mut stop_rx) => break 'call Ok(()),
+                    _ = tokio::time::sleep(CONNECTION_POLL) => {}
+                }
+                continue;
+            }
+
+            let now = Instant::now();
+            if now < next_attempt_at {
+                let attempt = media_attempt.max(control_attempt_seen);
+                let remaining = next_attempt_at.saturating_duration_since(now).as_millis() as u64;
+                shared.set_reconnect(Some(ReconnectStatus {
+                    attempt,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    next_delay_ms: remaining,
+                    reason: giveup_reason.clone(),
+                }));
+                let wait =
+                    Duration::from_millis(remaining.min(CONNECTION_POLL.as_millis() as u64).max(1));
+                tokio::select! {
+                    _ = wait_for_stop(&mut stop_rx) => break 'call Ok(()),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
+
+            let attempt = media_attempt.max(control_attempt_seen);
+            shared.reconnect_attempts.fetch_add(1, Ordering::Relaxed);
+            shared.set_reconnect(Some(ReconnectStatus {
+                attempt,
+                elapsed_ms: elapsed.as_millis() as u64,
+                next_delay_ms: 0,
+                reason: giveup_reason.clone(),
+            }));
+            if connection
+                .send(Command::Voice {
+                    request: format!("call-reconnect-{media_attempt}"),
+                })
+                .is_err()
+            {
+                media_attempt = media_attempt.saturating_add(1);
+                next_attempt_at =
+                    Instant::now() + Duration::from_millis(policy.delay_ms(media_attempt));
+                continue;
+            }
+
+            let wait_start = Instant::now();
+            let wait_limit = Duration::from_secs(10).min(
+                total
+                    .saturating_sub(reconnect_started.elapsed())
+                    .max(Duration::from_millis(100)),
+            );
+            let mut new_endpoint: Option<VoiceEndpoint> = None;
+            let mut new_server_id = String::new();
+            while wait_start.elapsed() < wait_limit && reconnect_started.elapsed() < total {
+                if shared.is_stopping() {
+                    break 'call Ok(());
+                }
+                let _ = poll_control(
+                    &connection,
+                    &mut last_revision,
+                    &mut last_status,
+                    &mut latest_slots,
+                );
+                if last_status.phase == "reconnecting" || last_status.phase == "disconnected" {
+                    break;
+                }
+                if let Some(candidate) = &last_status.voice_endpoint
+                    && candidate.voice != old_voice_id
+                {
+                    new_endpoint = Some(candidate.clone());
+                    new_server_id = last_status.server_id.clone();
+                    break;
+                }
+                tokio::select! {
+                    _ = wait_for_stop(&mut stop_rx) => break 'call Ok(()),
+                    _ = tokio::time::sleep(CONNECTION_POLL) => {}
+                }
+            }
+            let Some(new_endpoint) = new_endpoint else {
+                media_attempt = media_attempt.saturating_add(1);
+                next_attempt_at =
+                    Instant::now() + Duration::from_millis(policy.delay_ms(media_attempt));
+                continue;
+            };
+
+            let remaining = total
+                .saturating_sub(reconnect_started.elapsed())
+                .max(Duration::from_millis(100));
+            let connect_wait = remaining.min(Duration::from_secs(12));
+            let connect_result = tokio::select! {
+                _ = wait_for_stop(&mut stop_rx) => break 'call Ok(()),
+                result = tokio::time::timeout(
+                    connect_wait,
+                    VoiceSession::connect(&new_endpoint, &identity, &new_server_id),
+                ) => result,
+            };
+            let new_session = match connect_result {
+                Ok(Ok(session)) => Arc::new(session),
+                _ => {
+                    media_attempt = media_attempt.saturating_add(1);
+                    next_attempt_at =
+                        Instant::now() + Duration::from_millis(policy.delay_ms(media_attempt));
+                    continue;
+                }
+            };
+            if connection
+                .send(Command::Controls {
+                    request: "call-controls".into(),
+                    send: true,
+                    receive: true,
+                })
+                .is_err()
+            {
+                media_attempt = media_attempt.saturating_add(1);
+                next_attempt_at =
+                    Instant::now() + Duration::from_millis(policy.delay_ms(media_attempt));
+                continue;
+            }
+            break Ok((new_session, new_endpoint, attempt));
+        };
+
+        let (new_session, new_endpoint, attempts_used) = match recovered {
+            Ok(value) => value,
+            Err(error) => break 'call Err(error),
+        };
+        let elapsed = reconnect_started.elapsed();
+        shared.set_rtt_tracker(new_session.rtt_tracker());
+        shared.downlink_silence_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut slot) = send_slot.lock() {
+            *slot = Some(new_session.clone());
+        }
+        if !shared.state.recovered() {
+            if shared.is_stopping() {
+                break 'call Ok(());
+            }
+            break 'call Err("VoiceCall 状态异常：无法从 Reconnecting 恢复 Live".into());
+        }
+        media = Some(MediaTasks::spawn(
+            &shared,
+            &new_session,
+            frame_tx.clone(),
+            dump_arrivals_sink.clone(),
+        ));
+        live_session = Some(new_session.clone());
+        current_endpoint = new_endpoint;
+        let _ = slot_tx.try_send(latest_slots.clone());
+        slots_unsent = false;
+        shared.set_reconnect(None);
+        shared.reconnect_successes.fetch_add(1, Ordering::Relaxed);
+        shared
+            .reconnect_total_ms
+            .fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+        shared.media_rehandshakes.fetch_add(1, Ordering::Relaxed);
+        print_reconnect_ok(attempts_used, elapsed);
+        let now = Instant::now();
+        live_since = now;
+        media_live_since = now;
+        last_input_change = now;
+        last_output_change = now;
+        let after = audio.stats();
+        last_input_callbacks = after.input_callbacks;
+        last_output_callbacks = after.output_callbacks;
+        last_media_faults = shared.media_faults.load(Ordering::Relaxed);
+        jitter_events = JitterEventDetector::new(JitterEventConfig::default());
+        control_generation = last_status.generation;
     };
 
-    // Flush jitter-buffer episodes that were still open when the call ended.
     let flush_now = Instant::now();
     let flush_live_ms = flush_now.saturating_duration_since(live_since).as_millis() as u64;
     for event in jitter_events.finish(flush_now, now_unix_ms(), flush_live_ms) {
         emit_jitter_event(&shared, &event);
     }
 
-    // ---- 9. Teardown. -----------------------------------------------------
+    // ---- 8. Teardown. -----------------------------------------------------
     match &outcome {
         Ok(()) => {
             if !shared.is_stopping() {
@@ -1910,24 +2414,22 @@ where
         }
         Err(reason) => shared.fail(reason),
     }
-    // Best effort: turn receive/send off on the server before closing.
     let _ = connection.send(Command::Controls {
         request: "call-stop".into(),
         send: false,
         receive: false,
     });
-    // Stops the ticker thread (closure returns None once stopping), then the
-    // audio streams.
+    if let Ok(mut slot) = send_slot.lock() {
+        *slot = None;
+    }
     drop(ticker);
     drop(audio);
-    recv_task.abort();
+    if let Some(tasks) = media.take() {
+        tasks.stop().await;
+    }
+    let _ = live_session.take();
     send_task.abort();
-    probe_task.abort();
-    let _ = recv_task.await;
     let _ = send_task.await;
-    let _ = probe_task.await;
-    // Finalize the diagnostic WAV dumps after both producers have stopped.
-    // The sent dump is zero-padded up to the capture-clock end.
     if let Some(handle) = dump_sent_handle {
         handle.finish(Some(shared.capture_frames.load(Ordering::Relaxed)));
     }
@@ -1937,7 +2439,6 @@ where
     if let Some(handle) = dump_arrivals_handle {
         handle.finish();
     }
-    drop(session);
     outcome
 }
 
@@ -1982,6 +2483,42 @@ mod tests {
         assert!(state.stop());
         assert_eq!(state.phase(), CallPhase::Stopped);
         assert!(state.stop(), "stop must be idempotent");
+    }
+
+    #[test]
+    fn live_reconnecting_roundtrip_disables_audio_and_can_fail_or_stop() {
+        let state = CallState::new();
+        assert!(state.begin());
+        assert!(state.endpoint_received());
+        assert!(state.session_ready());
+        assert!(state.reconnect());
+        assert_eq!(state.phase(), CallPhase::Reconnecting);
+        assert!(!state.audio_send_enabled());
+        assert!(!state.audio_play_enabled());
+        assert!(!state.is_stopping());
+        assert!(!state.reconnect(), "Reconnecting→Reconnecting is rejected");
+        assert!(state.recovered());
+        assert_eq!(state.phase(), CallPhase::Live);
+        assert!(state.audio_send_enabled());
+        assert!(state.audio_play_enabled());
+
+        let state = CallState::new();
+        assert!(state.begin());
+        assert!(state.endpoint_received());
+        assert!(state.session_ready());
+        assert!(state.reconnect());
+        assert!(state.fail());
+        assert_eq!(state.phase(), CallPhase::Failed);
+        assert!(state.is_stopping());
+
+        let state = CallState::new();
+        assert!(state.begin());
+        assert!(state.endpoint_received());
+        assert!(state.session_ready());
+        assert!(state.reconnect());
+        assert!(state.stop());
+        assert_eq!(state.phase(), CallPhase::Stopped);
+        assert!(!state.recovered());
     }
 
     #[test]
@@ -2124,6 +2661,22 @@ mod tests {
         let (frames, _) = scheduler.push([0i16; FRAME_SAMPLES], true);
         assert_eq!(frames[0].seq, 17_477);
         assert_eq!(frames[0].ts, 4_473_925u32.wrapping_mul(960));
+    }
+
+    #[test]
+    fn reconnect_discards_pre_roll_but_keeps_seq_and_ts_monotonic() {
+        let mut scheduler = SendScheduler::new(3);
+        for _ in 0..3 {
+            let (frames, flushed) = scheduler.push([0i16; FRAME_SAMPLES], false);
+            assert!(frames.is_empty());
+            assert_eq!(flushed, 0);
+        }
+        scheduler.discard_for_reconnect();
+        let (frames, flushed) = scheduler.push([1i16; FRAME_SAMPLES], true);
+        assert_eq!(flushed, 0, "outage pre-roll must not be flushed");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 3);
+        assert_eq!(frames[0].ts, 3 * 960);
     }
 
     // ---- energy VAD: threshold, hangover, pre-roll -------------------------

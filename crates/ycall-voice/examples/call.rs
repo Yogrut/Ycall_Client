@@ -84,6 +84,8 @@ struct Args {
     dump_sent: Option<std::path::PathBuf>,
     dump_mix: Option<std::path::PathBuf>,
     dump_arrivals: Option<std::path::PathBuf>,
+    no_reconnect: bool,
+    reconnect_timeout_ms: u64,
 }
 
 #[cfg(windows)]
@@ -128,6 +130,8 @@ fn parse_args() -> Result<Args, String> {
     let mut dump_sent: Option<std::path::PathBuf> = None;
     let mut dump_mix: Option<std::path::PathBuf> = None;
     let mut dump_arrivals: Option<std::path::PathBuf> = None;
+    let mut no_reconnect = false;
+    let mut reconnect_timeout_ms = ycall_core::ReconnectPolicy::default().total_timeout_ms;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
     while index < raw.len() {
@@ -342,6 +346,14 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("--catchup-emergency-hold-ms 需要整数：{value}"))?;
             }
+            "--no-reconnect" => no_reconnect = true,
+            "--reconnect-timeout-ms" => {
+                let value = raw.get(index).ok_or("--reconnect-timeout-ms 缺少值")?;
+                index += 1;
+                reconnect_timeout_ms = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("--reconnect-timeout-ms 需要整数：{value}"))?;
+            }
             "--dump-sent" => {
                 dump_sent = Some(
                     raw.get(index)
@@ -376,6 +388,7 @@ fn parse_args() -> Result<Args, String> {
                      \x20      [--catchup] [--catchup-headroom-ms 300] [--catchup-trigger-ms 80]\n\
                      \x20      [--catchup-stop-ms 40] [--catchup-cooldown-ms 200] [--catchup-low-dbfs -40]\n\
                      \x20      [--catchup-emergency|--no-catchup-emergency] [--no-catchup]\n\
+                     \x20      [--no-reconnect] [--reconnect-timeout-ms 60000]\n\
                      \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav] [--dump-arrivals FILE.csv]"
                 );
                 std::process::exit(0);
@@ -420,6 +433,8 @@ fn parse_args() -> Result<Args, String> {
             dump_sent,
             dump_mix,
             dump_arrivals,
+            no_reconnect,
+            reconnect_timeout_ms,
         });
     }
     if !(1..=5).contains(&playback_target_frames) {
@@ -499,6 +514,8 @@ fn parse_args() -> Result<Args, String> {
         dump_sent,
         dump_mix,
         dump_arrivals,
+        no_reconnect,
+        reconnect_timeout_ms,
     })
 }
 
@@ -533,7 +550,8 @@ async fn run_async() -> Result<(), String> {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use ycall_core::{
-        Bookmark, ChannelKind, Command, Connection, Identity, Status, bookmark_options, platform,
+        Bookmark, ChannelKind, Command, Connection, Identity, ReconnectPolicy, Status,
+        bookmark_options, platform,
     };
     use ycall_voice::{CallConfig, CallPhase, VoiceCall};
 
@@ -542,6 +560,14 @@ async fn run_async() -> Result<(), String> {
         print_device_list();
         return Ok(());
     }
+    let reconnect_policy = ReconnectPolicy {
+        enabled: !args.no_reconnect,
+        total_timeout_ms: args.reconnect_timeout_ms,
+        ..ReconnectPolicy::default()
+    };
+    reconnect_policy
+        .validate()
+        .map_err(|error| format!("重连参数无效：{error}"))?;
     println!("==== Ycall 语音通话（5b CLI，直连语音服务端）====");
     println!("⚠ 请戴耳机：本示例使用麦克风和输出设备，外放可能啸叫/回声。");
     // The cloud launcher tees console output into a log file. Do not persist
@@ -549,6 +575,22 @@ async fn run_async() -> Result<(), String> {
     println!("服务器: <已输入>");
     println!("频道: {}", args.channel);
     println!("昵称: {}", args.nickname);
+    println!(
+        "重连: {}（控制 Ping {} ms / {} ms 无响应判定；UDP {} s 起提示 / {} s 重建；退避 {}→{} ms ±{}%，总预算 {} ms）",
+        if reconnect_policy.enabled {
+            "开"
+        } else {
+            "关"
+        },
+        reconnect_policy.control_ping_ms,
+        reconnect_policy.control_timeout_ms,
+        reconnect_policy.media_unstable_ms / 1000,
+        reconnect_policy.media_timeout_ms / 1000,
+        reconnect_policy.initial_delay_ms,
+        reconnect_policy.max_delay_ms,
+        reconnect_policy.jitter_percent,
+        reconnect_policy.total_timeout_ms,
+    );
     match (&args.input_device, &args.output_device) {
         (Some(input), Some(output)) => {
             println!("设备: 输入 `{input}` / 输出 `{output}`（按名称选择，找不到会回退默认并警告）")
@@ -647,7 +689,12 @@ async fn run_async() -> Result<(), String> {
         ..Bookmark::default()
     };
     let options = bookmark_options(&bookmark, platform())?;
-    let connection = Arc::new(Connection::start(args.data_dir.clone(), options)?);
+    let connection = Arc::new(Connection::start_with_policy(
+        args.data_dir.clone(),
+        options,
+        platform(),
+        reconnect_policy,
+    )?);
 
     let welcome = wait_status(
         &connection,
@@ -732,6 +779,7 @@ async fn run_async() -> Result<(), String> {
         dump_sent: args.dump_sent.clone(),
         dump_mix: args.dump_mix.clone(),
         dump_arrivals: args.dump_arrivals.clone(),
+        reconnect: reconnect_policy,
         ..CallConfig::default()
     };
     call_config.mixer.jitter = jitter_config;
@@ -810,7 +858,9 @@ async fn run_async() -> Result<(), String> {
                 &current,
                 args.dump_sent.is_some() || args.dump_mix.is_some() || args.dump_arrivals.is_some(),
             );
-            print_latency(&current);
+            if current.phase != CallPhase::Reconnecting {
+                print_latency(&current);
+            }
             previous = current;
             last_report = Instant::now();
         }
@@ -832,6 +882,21 @@ async fn run_async() -> Result<(), String> {
     let final_stats = call.stats();
     call.stop();
     drop(connection);
+    if final_stats.reconnect_attempts
+        + final_stats.reconnect_successes
+        + final_stats.reconnect_giveups
+        > 0
+    {
+        println!(
+            "重连汇总: 尝试 {} / 成功 {} / 放弃 {} / 媒体重建 {} 次 / 中断累计 {:.1} s / 重连期间跳过采集 {} 帧",
+            final_stats.reconnect_attempts,
+            final_stats.reconnect_successes,
+            final_stats.reconnect_giveups,
+            final_stats.media_rehandshakes,
+            final_stats.reconnect_total_ms as f64 / 1000.0,
+            final_stats.reconnect_skipped_frames,
+        );
+    }
     match exit_error {
         Some(error) => {
             println!(
@@ -915,6 +980,52 @@ fn print_stats(
     } else {
         "VAD".to_owned()
     };
+    if current.phase == ycall_voice::CallPhase::Reconnecting {
+        let info = current.reconnect.as_ref();
+        let attempt = info.map_or(0, |value| value.attempt);
+        let elapsed_s = info.map_or(0, |value| value.elapsed_ms) as f64 / 1000.0;
+        let next = match info.map(|value| value.next_delay_ms) {
+            Some(ms) if ms > 0 => format!("；下次重试 {:.1} s 后", ms as f64 / 1000.0),
+            _ => String::new(),
+        };
+        let reason = info.map_or("控制连接或 UDP 中断", |value| value.reason.as_str());
+        println!(
+            "[{:6.1}s] Reconnecting | 重连中（第 {} 次，已 {:.1} s）{} | 发送 0/s | 接收 0/s | 缓冲 {} 包 | 当前目标 {} | RTT — | 连接不稳（{:.1}s 无下行）| 重连累计: 尝试 {} / 成功 {} / 放弃 {} | 原因 {}",
+            elapsed,
+            attempt,
+            elapsed_s,
+            next,
+            current.jitter_buffered_packets,
+            target,
+            current.downlink_silence_ms as f64 / 1000.0,
+            current.reconnect_attempts,
+            current.reconnect_successes,
+            current.reconnect_giveups,
+            reason,
+        );
+        return;
+    }
+    let unstable_suffix = if current.downlink_silence_ms >= 3_000 {
+        format!(
+            " | 连接不稳（{:.1}s 无下行）",
+            current.downlink_silence_ms as f64 / 1000.0
+        )
+    } else {
+        String::new()
+    };
+    let reconnect_suffix =
+        if current.reconnect_attempts + current.reconnect_successes + current.reconnect_giveups > 0
+        {
+            format!(
+                " | 重连 尝试 {} / 成功 {} / 放弃 {}（累计中断 {:.1} s）",
+                current.reconnect_attempts,
+                current.reconnect_successes,
+                current.reconnect_giveups,
+                current.reconnect_total_ms as f64 / 1000.0,
+            )
+        } else {
+            String::new()
+        };
     let dump_suffix = if dump_enabled {
         format!(
             " | dump sent {} 帧（丢 {}）/ mix {} 帧（丢 {}）/ arrivals {} 行（丢 {}、错 {}）/ 错误 {}",
@@ -947,7 +1058,7 @@ fn print_stats(
         None => "RTT —（无样本）".to_owned(),
     };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{} | {} | 追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（{} 帧）",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{} | {} | 追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（{} 帧）{}{}",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -995,6 +1106,8 @@ fn print_stats(
         current.mixer_totals.catchup_dropped_frames,
         current.mixer_totals.catchup_emergency_events,
         current.mixer_totals.catchup_emergency_dropped_frames,
+        unstable_suffix,
+        reconnect_suffix,
     );
 }
 

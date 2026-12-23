@@ -5,6 +5,7 @@ use crate::command::Command;
 use crate::identity::Identity;
 use crate::models::{Snapshot, TextMessage, VoiceEndpoint};
 use crate::protection::KeyProtection;
+use crate::reconnect::{ReconnectPolicy, ReconnectStatus};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -53,6 +54,11 @@ pub struct Status {
     pub chat_reply: Option<(u64, bool)>,
     pub server_id: String,
     pub voice_endpoint: Option<VoiceEndpoint>,
+    /// 0 before the first Welcome; increments on every successful control
+    /// authentication, including reconnects.
+    pub generation: u64,
+    /// Progress while `phase == "reconnecting"`; None while connected.
+    pub reconnect: Option<ReconnectStatus>,
 }
 impl Status {
     pub fn channel_id(&self) -> &str {
@@ -81,6 +87,8 @@ impl Default for Status {
             chat_reply: None,
             server_id: String::new(),
             voice_endpoint: None,
+            generation: 0,
+            reconnect: None,
         }
     }
 }
@@ -179,137 +187,379 @@ async fn receive(socket: &mut Socket) -> Result<Value, String> {
         }
     }
 }
-async fn run(
-    directory: PathBuf,
-    mut options: Options,
-    state: Arc<Mutex<Status>>,
-    mut commands: mpsc::Receiver<Value>,
-    protection: &'static dyn KeyProtection,
-) -> Result<(), String> {
-    let address = origin(&options.address)?;
-    let identity = Identity::load(&directory, protection)?;
-    edit(&state, |s| s.uid = identity.uid.clone());
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// A classified control-attempt failure.
+struct RunError {
+    message: String,
+    /// Short, privacy-safe category stored in `ReconnectStatus.reason`.
+    reason: &'static str,
+    retryable: bool,
+}
+
+impl RunError {
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reason: "控制连接中断",
+            retryable: true,
+        }
+    }
+
+    fn timeout(message: impl Into<String>, reason: &'static str) -> Self {
+        Self {
+            message: message.into(),
+            reason,
+            retryable: true,
+        }
+    }
+
+    fn terminal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reason: "服务器拒绝或协议不兼容",
+            retryable: false,
+        }
+    }
+
+    fn server_end(message: String) -> Self {
+        let retryable = is_retryable_server_end(&message);
+        Self {
+            message,
+            reason: if retryable {
+                "旧连接仍占用或服务器暂时不可用"
+            } else {
+                "服务器要求结束连接"
+            },
+            retryable,
+        }
+    }
+
+    fn scrubbed(mut self, address: &str) -> Self {
+        self.message = scrub_server_address(address, &self.message);
+        self
+    }
+}
+
+impl From<String> for RunError {
+    fn from(message: String) -> Self {
+        Self::transport(message)
+    }
+}
+
+/// Old servers reject a same-UID reconnect while the stale session is still
+/// present. During C1 that rejection is retried until the old session expires
+/// (or the reconnect budget runs out); other server `End` messages are final.
+fn is_retryable_server_end(message: &str) -> bool {
+    [
+        "已在另一客户端连接",
+        "身份验证繁忙",
+        "服务器正在关闭",
+        "人数已达上限",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// Never put the configured server address into logs/status reconnect reasons.
+fn scrub_server_address(address: &str, message: &str) -> String {
+    let mut out = message.replace(address, "<server>");
+    if let Ok(url) = url::Url::parse(address)
+        && let Some(host) = url.host_str().filter(|host| !host.is_empty())
+    {
+        out = out.replace(host, "<server>");
+    }
+    out
+}
+
+/// Last confirmed channel and password, plus a Join whose confirmation is
+/// still pending. Passwords stay in memory only and are dropped with Options/
+/// this supervisor state; they are never logged.
+#[derive(Default)]
+struct ResumeChannel {
+    channel: Option<(String, String)>,
+    pending: Option<(String, String)>,
+}
+
+fn own_channel(snapshot: &Snapshot, uid: &str) -> Option<String> {
+    snapshot
+        .members
+        .iter()
+        .find(|member| member.uid == uid)
+        .map(|member| member.channel.clone())
+}
+
+fn default_channel_id<'a>(snapshot: &'a Snapshot, options: &Options) -> Option<&'a str> {
+    if options.default_channel.is_empty() {
+        return None;
+    }
+    snapshot
+        .channels
+        .iter()
+        .find(|channel| channel.name == options.default_channel)
+        .map(|channel| channel.id.as_str())
+}
+
+fn update_resume(resume: &mut ResumeChannel, options: &Options, snapshot: &Snapshot, uid: &str) {
+    let Some(own) = own_channel(snapshot, uid) else {
+        return;
+    };
+    if resume
+        .pending
+        .as_ref()
+        .is_some_and(|(pending_id, _)| *pending_id == own)
+    {
+        let (_, password) = resume.pending.take().expect("pending checked");
+        resume.channel = Some((own, password));
+        return;
+    }
+    if resume.channel.as_ref().is_none_or(|(id, _)| *id != own) {
+        let password = if default_channel_id(snapshot, options).is_some_and(|id| id == own) {
+            options.channel_password.clone()
+        } else {
+            String::new()
+        };
+        resume.channel = Some((own, password));
+    }
+}
+
+struct Attempt<'a> {
+    address: &'a str,
+    directory: &'a std::path::Path,
+    identity: &'a Identity,
+    options: &'a Options,
+    state: &'a Arc<Mutex<Status>>,
+    commands: &'a mut mpsc::Receiver<Value>,
+    generation: &'a mut u64,
+    resume: &'a mut ResumeChannel,
+    policy: &'a ReconnectPolicy,
+    reconnecting: bool,
+    budget: Option<Duration>,
+}
+
+/// One control WebSocket session: connect, authenticate, restore the channel,
+/// then pump events until a failure, stop, or closed command channel.
+async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
+    let address = ctx.address;
+    let directory = ctx.directory;
+    let identity = ctx.identity;
+    let options = ctx.options;
+    let state = ctx.state;
+    let commands = &mut *ctx.commands;
+    let generation = &mut *ctx.generation;
+    let resume = &mut *ctx.resume;
+    let policy = ctx.policy;
+    let reconnecting = ctx.reconnecting;
+
     let endpoint = format!("{}/api/ycall/ws", address.replacen("http", "ws", 1));
     let config = WebSocketConfig::default()
         .max_message_size(Some(150000))
         .max_frame_size(Some(150000));
+    let connect_timeout = ctx.budget.map_or(CONNECT_TIMEOUT, |budget| {
+        budget.clamp(CONNECT_TIMEOUT / 100, CONNECT_TIMEOUT)
+    });
     let (mut socket, _) = timeout(
-        Duration::from_secs(10),
+        connect_timeout,
         tokio_tungstenite::connect_async_with_config(endpoint, Some(config), true),
     )
     .await
-    .map_err(|_| "连接超时")?
-    .map_err(|e| format!("无法连接，请检查地址、HTTP/HTTPS 协议及证书：{e}"))?;
+    .map_err(|_| RunError::timeout("连接超时", "连接服务器超时"))?
+    .map_err(|error| {
+        RunError::transport(format!(
+            "无法连接，请检查地址、HTTP/HTTPS 协议及证书：{error}"
+        ))
+    })?;
+
+    let handshake_timeout = ctx.budget.map_or(HANDSHAKE_TIMEOUT, |budget| {
+        budget.clamp(HANDSHAKE_TIMEOUT / 100, HANDSHAKE_TIMEOUT)
+    });
     let handshake = async {
         let challenge = receive(&mut socket).await?;
         let server = challenge["server"]
             .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .ok_or("服务器身份无效")?
+            .filter(|server| !server.is_empty() && server.len() <= 64)
+            .ok_or_else(|| RunError::terminal("服务器身份无效"))?
             .to_owned();
-        let nonce = challenge["nonce"].as_str().ok_or("服务器挑战无效")?;
+        let nonce = challenge["nonce"]
+            .as_str()
+            .ok_or_else(|| RunError::terminal("服务器挑战无效"))?;
         if challenge["type"] != "challenge"
             || challenge["version"] != 1
-            || STANDARD.decode(nonce).map_or(true, |b| b.len() != 32)
+            || STANDARD
+                .decode(nonce)
+                .map_or(true, |bytes| bytes.len() != 32)
         {
-            return Err("服务器协议不兼容".into());
+            return Err(RunError::terminal("服务器协议不兼容"));
         }
-        crate::pins::pin(&directory, &address, &server, false)?;
+        crate::pins::pin(directory, address, &server, false).map_err(RunError::terminal)?;
         let password_required = challenge["password_required"]
             .as_bool()
-            .ok_or("服务器密码状态无效")?;
+            .ok_or_else(|| RunError::terminal("服务器密码状态无效"))?;
         let channel_password_required = challenge["channel_password_required"]
             .as_bool()
-            .ok_or("频道密码状态无效")?;
-        edit(&state, |s| {
-            s.password_required = password_required;
-            s.channel_password_required = channel_password_required;
+            .ok_or_else(|| RunError::terminal("频道密码状态无效"))?;
+        edit(state, |status| {
+            status.password_required = password_required;
+            status.channel_password_required = channel_password_required;
         });
         if (password_required && options.password.is_empty())
             || (channel_password_required && options.channel_password.is_empty())
         {
-            return Err("请输入连接密码".into());
+            return Err(RunError::terminal("请输入连接密码"));
         }
-        send(&mut socket, json!({"type":"auth","version":1,"audience":address,"public_key":identity.public,"signature":identity.sign(&server, nonce, &address),"nickname":options.nickname,"password":options.password,"channel_password":options.channel_password})).await?;
+        // S2 capability negotiation: only send the optional reconnect flag
+        // when the server advertised it; otherwise keep the old Auth shape.
+        let reconnect_supported = challenge["reconnect"].as_bool() == Some(true);
+        let send_reconnect = reconnecting && reconnect_supported;
+        let mut auth = json!({
+            "type": "auth",
+            "version": 1,
+            "audience": address,
+            "public_key": identity.public,
+            "signature": identity.sign(&server, nonce, address),
+            "nickname": options.nickname,
+            "password": options.password,
+            "channel_password": options.channel_password,
+        });
+        if send_reconnect {
+            auth["reconnect"] = json!(true);
+        }
+        send(&mut socket, auth).await?;
         let welcome = receive(&mut socket).await?;
         if welcome["type"] == "end" {
-            return Err(welcome["message"].as_str().unwrap_or("身份验证失败").into());
+            return Err(RunError::server_end(
+                welcome["message"]
+                    .as_str()
+                    .unwrap_or("身份验证失败")
+                    .to_owned(),
+            ));
         }
         if welcome["type"] != "welcome"
             || welcome["uid"] != identity.uid
             || welcome["server"] != server
         {
-            return Err("服务器身份验证响应无效".into());
+            return Err(RunError::terminal("服务器身份验证响应无效"));
         }
-        let snapshot = parse_snapshot(&welcome["snapshot"], &identity.uid)?;
-        crate::pins::pin(&directory, &address, &server, true)?;
-        edit(&state, |s| {
-            s.phase = "connected".into();
-            s.message = "已连接服务器".into();
-            s.snapshot = Some(snapshot.clone());
-            s.uid = identity.uid.clone();
-            s.server_id = server.clone();
-        });
-        Ok::<Snapshot, String>(snapshot)
+        let snapshot =
+            parse_snapshot(&welcome["snapshot"], &identity.uid).map_err(RunError::terminal)?;
+        crate::pins::pin(directory, address, &server, true).map_err(RunError::terminal)?;
+        Ok::<(Snapshot, String, bool), RunError>((snapshot, server, send_reconnect))
     };
-    let snapshot = timeout(Duration::from_secs(12), handshake)
+    let (snapshot, server, takeover) = timeout(handshake_timeout, handshake)
         .await
-        .map_err(|_| "身份验证超时")??;
-    options.password.zeroize();
+        .map_err(|_| RunError::timeout("身份验证超时", "身份验证超时"))??;
+
+    let next_generation = generation.wrapping_add(1);
+    *generation = next_generation;
+    let first_connect = next_generation == 1;
+    edit(state, |status| {
+        status.phase = "connected".into();
+        status.message = if first_connect {
+            "已连接服务器".into()
+        } else {
+            "已重新连接服务器".into()
+        };
+        status.snapshot = Some(snapshot.clone());
+        status.uid = identity.uid.clone();
+        status.server_id = server;
+        status.voice_endpoint = None;
+        status.generation = next_generation;
+        status.reconnect = None;
+    });
+    update_resume(resume, options, &snapshot, &identity.uid);
+
     let mut counter = 0u64;
     let mut pending = HashSet::new();
-    // Control admission is not audio readiness. Until native media is implemented,
-    // explicitly publish disabled capture/playback instead of claiming an open mic.
-    counter += 1;
-    pending.insert(counter.to_string());
-    send(
-        &mut socket,
-        json!({"type":"controls","request":counter.to_string(),"send":false,"receive":false}),
-    )
-    .await?;
-    if !options.default_channel.is_empty()
+    // A reconnect takeover inherits the old session's controls/voice flags;
+    // do not send the first-connect `controls{false,false}` in that case.
+    if !takeover {
+        counter += 1;
+        pending.insert(counter.to_string());
+        send(
+            &mut socket,
+            json!({"type":"controls","request":counter.to_string(),"send":false,"receive":false}),
+        )
+        .await?;
+    }
+
+    // Restore the last confirmed channel (or the bookmark's default channel) on
+    // every new control connection. Same-channel Join is an idempotent no-op.
+    let own = own_channel(&snapshot, &identity.uid);
+    let mut target = None;
+    if let Some((id, password)) = resume.channel.clone()
+        && snapshot.channels.iter().any(|channel| channel.id == id)
+    {
+        target = Some((id, password));
+    }
+    if target.is_none()
         && let Some(channel) = snapshot
             .channels
             .iter()
             .find(|channel| channel.name == options.default_channel)
     {
-        counter += 1;
-        pending.insert(counter.to_string());
-        send(&mut socket, json!({"type":"join","request":counter.to_string(),"channel":channel.id,"password":options.channel_password})).await?;
+        target = Some((channel.id.clone(), options.channel_password.clone()));
     }
-    options.channel_password.zeroize();
-    let mut ping = tokio::time::interval_at(
-        Instant::now() + Duration::from_secs(15),
-        Duration::from_secs(15),
-    );
-    let mut awaiting_ping = None;
-    let mut awaiting_chat = None;
+    if let Some((id, password)) = target {
+        if own.as_deref() != Some(id.as_str()) {
+            counter += 1;
+            pending.insert(counter.to_string());
+            send(
+                &mut socket,
+                json!({"type":"join","request":counter.to_string(),"channel":id,"password":password}),
+            )
+            .await?;
+            resume.pending = Some((id, password));
+        } else {
+            resume.channel = Some((id, password));
+        }
+    }
+
+    let ping_every = Duration::from_millis(policy.control_ping_ms.max(10));
+    let ping_timeout = Duration::from_millis(policy.control_timeout_ms.max(1));
+    let mut ping = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_server_activity = Instant::now();
+    let mut awaiting_chat: Option<u64> = None;
     loop {
         let command = tokio::select! {
             _ = ping.tick() => {
-                if awaiting_ping.is_some() { return Err("服务器保活响应超时".into()); }
+                if last_server_activity.elapsed() >= ping_timeout {
+                    return Err(RunError::timeout(
+                        format!(
+                            "服务器保活响应超时（{} ms 无响应）",
+                            policy.control_timeout_ms
+                        ),
+                        "保活超时（15 s 无响应）",
+                    ));
+                }
                 Some(json!({"type":"ping"}))
             },
             command = commands.recv() => command,
             event = receive(&mut socket) => {
-                let event = event?;
+                let event = event.map_err(RunError::transport)?;
+                last_server_activity = Instant::now();
                 match event["type"].as_str() {
                     Some("snapshot") => {
-                        let next = parse_snapshot(&event["snapshot"], &identity.uid)?;
-                        edit(&state, |s| {
-                            let previous_channel = s.channel_id().to_owned();
-                            s.snapshot = Some(next);
-                            if previous_channel != s.channel_id() {
-                                s.messages = Arc::default();
+                        let next = parse_snapshot(&event["snapshot"], &identity.uid)
+                            .map_err(RunError::terminal)?;
+                        update_resume(resume, options, &next, &identity.uid);
+                        edit(state, |status| {
+                            let previous_channel = status.channel_id().to_owned();
+                            status.snapshot = Some(next);
+                            if previous_channel != status.channel_id() {
+                                status.messages = Arc::default();
                             }
                         });
                     }
                     Some("text") => {
                         if let Ok(message) = serde_json::from_value::<TextMessage>(event.clone()) {
-                            edit(&state, |s| {
-                                if message.channel == s.channel_id() && !s.channel_id().is_empty() {
+                            edit(state, |status| {
+                                if message.channel == status.channel_id()
+                                    && !status.channel_id().is_empty()
+                                {
                                     const MESSAGE_LIMIT: usize = 200;
-                                    let messages = Arc::make_mut(&mut s.messages);
+                                    let messages = Arc::make_mut(&mut status.messages);
                                     if messages.len() == MESSAGE_LIMIT {
                                         messages.pop_front();
                                     }
@@ -318,35 +568,54 @@ async fn run(
                             });
                         }
                     }
-                    Some("end") => return Err(event["message"].as_str().unwrap_or("服务器已断开").into()),
+                    Some("end") => {
+                        return Err(RunError::server_end(
+                            event["message"]
+                                .as_str()
+                                .unwrap_or("服务器已断开")
+                                .to_owned(),
+                        ));
+                    }
                     Some("result") => {
-                        let id = event["request"].as_str().ok_or("请求响应无效")?;
-                        if !pending.remove(id) { return Err("服务器响应请求标识无效".into()); }
-                        if awaiting_ping.as_deref() == Some(id) {
-                            awaiting_ping = None;
-                            continue;
+                        let id = event["request"]
+                            .as_str()
+                            .ok_or_else(|| RunError::terminal("请求响应无效"))?;
+                        if !pending.remove(id) {
+                            return Err(RunError::terminal("服务器响应请求标识无效"));
                         }
                         let ok = event["ok"] == true;
-                        edit(&state, |s| {
-                            if let Some(chat_id) = awaiting_chat.filter(|n: &u64| n.to_string() == id) {
+                        edit(state, |status| {
+                            if let Some(chat_id) = awaiting_chat
+                                .filter(|number: &u64| number.to_string() == id)
+                            {
                                 awaiting_chat = None;
-                                s.chat_reply = Some((chat_id, ok));
+                                status.chat_reply = Some((chat_id, ok));
                             }
                             if !ok {
-                                s.message = event["message"].as_str().unwrap_or("操作被拒绝").into();
+                                status.message = event["message"]
+                                    .as_str()
+                                    .unwrap_or("操作被拒绝")
+                                    .into();
                             }
                         });
                     }
-                    Some("notice") => edit(&state, |s| s.message = event["message"].as_str().unwrap_or("服务器通知").into()),
+                    Some("notice") => edit(state, |status| {
+                        status.message = event["message"]
+                            .as_str()
+                            .unwrap_or("服务器通知")
+                            .into();
+                    }),
                     Some("voice_endpoint") => {
                         if let Ok(endpoint) =
                             serde_json::from_value::<VoiceEndpoint>(event.clone())
                         {
-                            edit(&state, |s| s.voice_endpoint = Some(endpoint));
+                            edit(state, |status| status.voice_endpoint = Some(endpoint));
                         }
                     }
-                    Some("challenge" | "welcome") | None => return Err("服务器连接状态无效".into()),
-                    Some(_) => {}, // Media/management events are not implemented by this control-only stage.
+                    Some("challenge" | "welcome") | None => {
+                        return Err(RunError::terminal("服务器连接状态无效"));
+                    }
+                    Some(_) => {}
                 }
                 continue;
             }
@@ -355,16 +624,19 @@ async fn run(
             return Ok(());
         };
         if command["type"] == "voice" {
-            edit(&state, |s| s.voice_endpoint = None);
+            edit(state, |status| status.voice_endpoint = None);
+        }
+        if command["type"] == "join"
+            && let Some(channel) = command["channel"].as_str()
+        {
+            let password = command["password"].as_str().unwrap_or("").to_owned();
+            resume.pending = Some((channel.to_owned(), password));
         }
         if pending.len() >= 16 {
-            return Err("服务器请求未完成，已停止连接".into());
+            return Err(RunError::terminal("服务器请求未完成，已停止连接"));
         }
         counter += 1;
         let request = counter.to_string();
-        if command["type"] == "ping" {
-            awaiting_ping = Some(request.clone());
-        }
         if command["type"] == "text" {
             // The draft is scoped locally. The server derives the target from this session.
             let channel = command
@@ -372,15 +644,15 @@ async fn run(
                 .and_then(|fields| fields.remove("channel"));
             let current = state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|error| error.into_inner())
                 .channel_id()
                 .to_owned();
             if channel.as_ref().and_then(Value::as_str) != Some(current.as_str())
                 || current.is_empty()
             {
-                edit(&state, |s| {
-                    s.chat_reply = Some((counter, false));
-                    s.message = "频道已切换，消息未发送".into();
+                edit(state, |status| {
+                    status.chat_reply = Some((counter, false));
+                    status.message = "频道已切换，消息未发送".into();
                 });
                 continue;
             }
@@ -388,7 +660,141 @@ async fn run(
         }
         command["request"] = request.clone().into();
         pending.insert(request);
-        send(&mut socket, command).await?;
+        send(&mut socket, command)
+            .await
+            .map_err(RunError::transport)?;
+    }
+}
+
+fn set_reconnecting_status(
+    state: &Mutex<Status>,
+    attempt: u32,
+    elapsed: Duration,
+    next_delay_ms: u64,
+    reason: &str,
+) {
+    edit(state, |status| {
+        status.phase = "reconnecting".into();
+        status.message = format!(
+            "重连中（第 {attempt} 次，已 {:.1} s）",
+            elapsed.as_secs_f64()
+        );
+        status.voice_endpoint = None;
+        status.reconnect = Some(ReconnectStatus {
+            attempt,
+            elapsed_ms: elapsed.as_millis() as u64,
+            next_delay_ms,
+            reason: reason.to_owned(),
+        });
+    });
+}
+
+async fn supervisor(
+    directory: PathBuf,
+    options: Options,
+    state: Arc<Mutex<Status>>,
+    stop: CancellationToken,
+    mut commands: mpsc::Receiver<Value>,
+    protection: &'static dyn KeyProtection,
+    policy: ReconnectPolicy,
+) -> Result<(), String> {
+    if let Err(error) = policy.validate() {
+        return Err(format!("重连参数无效：{error}"));
+    }
+    let address = origin(&options.address)?;
+    let identity = Identity::load(&directory, protection)?;
+    edit(&state, |status| status.uid = identity.uid.clone());
+    let mut generation = 0u64;
+    let mut resume = ResumeChannel::default();
+    let mut ever_connected = false;
+    let mut reconnect_started: Option<Instant> = None;
+    let mut attempt: u32 = 0;
+    let mut reason = String::new();
+    loop {
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        // Wait before every reconnect attempt. The first one follows the
+        // initial 1 s delay; subsequent delays come from the 1/2/4/5 s policy.
+        if let Some(start) = reconnect_started {
+            let total = Duration::from_millis(policy.total_timeout_ms);
+            let elapsed = start.elapsed();
+            if elapsed >= total {
+                return Err(format!(
+                    "重连超时（已 {:.1} s，共 {} 次）：{reason}",
+                    elapsed.as_secs_f64(),
+                    attempt.saturating_sub(1)
+                ));
+            }
+            let remaining = total.saturating_sub(elapsed);
+            let delay = policy.delay_ms(attempt).min(remaining.as_millis() as u64);
+            set_reconnecting_status(&state, attempt, elapsed, delay, &reason);
+            tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+            }
+            if stop.is_cancelled() {
+                return Ok(());
+            }
+            while commands.try_recv().is_ok() {}
+            let elapsed = start.elapsed();
+            set_reconnecting_status(&state, attempt, elapsed, 0, &reason);
+        }
+        let budget = reconnect_started.map(|start| {
+            Duration::from_millis(policy.total_timeout_ms).saturating_sub(start.elapsed())
+        });
+        let before = generation;
+        let mut attempt_ctx = Attempt {
+            address: &address,
+            directory: &directory,
+            identity: &identity,
+            options: &options,
+            state: &state,
+            commands: &mut commands,
+            generation: &mut generation,
+            resume: &mut resume,
+            policy: &policy,
+            reconnecting: reconnect_started.is_some(),
+            budget,
+        };
+        let result = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            result = run_once(&mut attempt_ctx) => result,
+        };
+        let connected_this_attempt = generation > before;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if connected_this_attempt {
+                    ever_connected = true;
+                    reconnect_started = None;
+                    attempt = 0;
+                    reason.clear();
+                }
+                if !ever_connected || !policy.enabled || !error.retryable {
+                    return Err(error.scrubbed(&address).message);
+                }
+                if reconnect_started.is_none() {
+                    reconnect_started = Some(Instant::now());
+                    attempt = 1;
+                    reason = error.reason.to_owned();
+                } else {
+                    attempt = attempt.saturating_add(1);
+                }
+                let elapsed = reconnect_started.map_or(Duration::ZERO, |start| start.elapsed());
+                if elapsed >= Duration::from_millis(policy.total_timeout_ms) {
+                    return Err(format!(
+                        "重连超时（已 {:.1} s，共 {} 次）：{reason}",
+                        elapsed.as_secs_f64(),
+                        attempt.saturating_sub(1)
+                    ));
+                }
+                let remaining =
+                    Duration::from_millis(policy.total_timeout_ms).saturating_sub(elapsed);
+                let delay = policy.delay_ms(attempt).min(remaining.as_millis() as u64);
+                set_reconnecting_status(&state, attempt, elapsed, delay, &reason);
+            }
+        }
     }
 }
 
@@ -402,10 +808,25 @@ impl Connection {
         options: Options,
         protection: &'static dyn KeyProtection,
     ) -> Result<Self, String> {
+        Self::start_with_policy(directory, options, protection, ReconnectPolicy::default())
+    }
+
+    /// Like [`Self::start_with`], with an explicit reconnect policy. Initial
+    /// connection failures are not retried; automatic reconnect starts only
+    /// after the first successful Welcome.
+    pub fn start_with_policy(
+        directory: PathBuf,
+        options: Options,
+        protection: &'static dyn KeyProtection,
+        policy: ReconnectPolicy,
+    ) -> Result<Self, String> {
         origin(&options.address)?;
         if options.nickname.trim().is_empty() || options.nickname.chars().count() > 64 {
             return Err("请输入有效昵称".into());
         }
+        policy
+            .validate()
+            .map_err(|error| format!("重连参数无效：{error}"))?;
         let state = Arc::new(Mutex::new(Status::default()));
         let cancel = CancellationToken::new();
         let (commands, receiver) = mpsc::channel(8);
@@ -421,11 +842,13 @@ impl Connection {
                     stop,
                     receiver,
                     protection,
+                    policy,
                 );
                 edit(&worker_state, |status| {
                     status.phase = "disconnected".into();
                     status.snapshot = None;
                     status.voice_endpoint = None;
+                    status.reconnect = None;
                     status.message = result.err().unwrap_or_else(|| "已断开服务器".into());
                 });
             })
@@ -443,6 +866,15 @@ impl Connection {
     }
 
     pub fn send(&self, command: Command) -> Result<(), String> {
+        {
+            let status = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if status.phase == "reconnecting" {
+                return Err("正在重连，请稍后".into());
+            }
+            if status.phase == "disconnected" {
+                return Err("服务器已断开".into());
+            }
+        }
         self.commands
             .try_send(command.to_json())
             .map_err(|error| match error {
@@ -465,19 +897,22 @@ fn run_worker(
     stop: CancellationToken,
     receiver: mpsc::Receiver<Value>,
     protection: &'static dyn KeyProtection,
+    policy: ReconnectPolicy,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(2)
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(async {
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => Ok(()),
-            result = run(directory, options, state.clone(), receiver, protection) => result,
-        }
-    });
+    let result = runtime.block_on(supervisor(
+        directory,
+        options,
+        state.clone(),
+        stop,
+        receiver,
+        protection,
+        policy,
+    ));
     // An OS DNS lookup can outlive cancellation. Bound shutdown on the worker.
     runtime.shutdown_timeout(Duration::from_millis(100));
     result
@@ -692,5 +1127,63 @@ mod tests {
             assert_eq!(endpoint.max_datagram, 1200);
             assert_eq!(endpoint.max_opus, 960);
         }
+    }
+
+    #[test]
+    fn old_session_duplicate_rejections_are_retried_but_kicks_are_terminal() {
+        assert!(is_retryable_server_end(
+            "此身份已在另一客户端连接，请先断开原连接"
+        ));
+        assert!(is_retryable_server_end("身份验证繁忙，请重新连接"));
+        assert!(is_retryable_server_end("服务器正在关闭"));
+        assert!(is_retryable_server_end("服务器人数已达上限（20 人）"));
+        assert!(!is_retryable_server_end("此身份已被服务器封禁"));
+        assert!(!is_retryable_server_end("服务器密码已更改，请重新连接"));
+        assert!(!is_retryable_server_end("频道配置已改变，请重新连接"));
+        assert!(!is_retryable_server_end("客户端请求队列已满，连接已结束"));
+        assert!(!RunError::server_end("此身份已被服务器封禁".into()).retryable);
+        assert!(RunError::server_end("此身份已在另一客户端连接".into()).retryable);
+        assert!(!RunError::terminal("服务器协议不兼容").retryable);
+        assert!(RunError::transport("socket reset").retryable);
+    }
+
+    #[test]
+    fn server_address_is_scrubbed_from_error_text() {
+        let address = "http://voice.example.test:3040";
+        let message =
+            format!("无法连接 {address} (ws://voice.example.test:3040/api/ycall/ws): refused");
+        let scrubbed = scrub_server_address(address, &message);
+        assert!(!scrubbed.contains("voice.example.test"));
+        assert!(scrubbed.contains("<server>"));
+        assert_eq!(scrub_server_address(address, "plain error"), "plain error");
+    }
+
+    #[test]
+    fn resume_channel_tracks_confirmed_join_and_clears_pending_on_snapshot() {
+        let mut resume = ResumeChannel::default();
+        let options = Options {
+            address: "http://127.0.0.1:3040".into(),
+            nickname: "me".into(),
+            password: String::new(),
+            channel_password: "pw".into(),
+            default_channel: "Text".into(),
+        };
+        let snapshot = parse_snapshot(&valid_snapshot(), &uid()).unwrap();
+        update_resume(&mut resume, &options, &snapshot, &uid());
+        assert_eq!(
+            resume.channel,
+            Some(("text".to_owned(), "pw".to_owned())),
+            "default channel password is retained in memory"
+        );
+        resume.pending = Some(("voice".to_owned(), "voicepw".to_owned()));
+        let mut value = valid_snapshot();
+        value["members"][0]["channel"] = json!("voice");
+        let snapshot = parse_snapshot(&value, &uid()).unwrap();
+        update_resume(&mut resume, &options, &snapshot, &uid());
+        assert_eq!(
+            resume.channel,
+            Some(("voice".to_owned(), "voicepw".to_owned()))
+        );
+        assert!(resume.pending.is_none());
     }
 }

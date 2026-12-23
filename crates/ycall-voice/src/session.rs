@@ -63,6 +63,9 @@ pub(crate) struct RttTracker {
     samples: AtomicU64,
     recent_us: Mutex<VecDeque<u64>>,
     last_at: Mutex<Option<std::time::Instant>>,
+    /// Any AEAD-valid downstream packet (PONG or AUDIO), independent of RTT
+    /// sample freshness.
+    last_downlink_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl RttTracker {
@@ -77,7 +80,22 @@ impl RttTracker {
             samples: AtomicU64::new(0),
             recent_us: Mutex::new(VecDeque::new()),
             last_at: Mutex::new(None),
+            last_downlink_at: Mutex::new(None),
         }
+    }
+
+    fn note_downlink(&self) {
+        if let Ok(mut slot) = self.last_downlink_at.lock() {
+            *slot = Some(std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn downlink_age_ms(&self) -> Option<u64> {
+        self.last_downlink_at
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .map(|at| at.elapsed().as_millis() as u64)
     }
 
     /// Start a probe and remember its send instant.
@@ -469,6 +487,11 @@ impl VoiceSession {
         self.rtt.clone()
     }
 
+    /// Milliseconds since the newest AEAD-valid downlink packet (PONG or AUDIO).
+    pub(crate) fn downlink_age_ms(&self) -> Option<u64> {
+        self.rtt.downlink_age_ms()
+    }
+
     /// Return the next downstream AUDIO frame. PONG/READY/unknown types, bad
     /// codecs, oversize frames and unauthenticated packets are skipped.
     pub async fn recv(&self) -> Result<AudioFrame, String> {
@@ -489,6 +512,9 @@ impl VoiceSession {
             let Ok(plain) = opened else {
                 continue;
             };
+            // Any authenticated downlink (PONG or AUDIO) proves the media path
+            // is alive; RTT freshness is a separate, stricter signal.
+            self.rtt.note_downlink();
             if let Some(token) = pong_token(&plain) {
                 // Keepalive PONGs carry token 0 and leave the RTT statistics
                 // untouched; probe PONGs feed the RTT estimate. In both cases

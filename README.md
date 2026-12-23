@@ -300,3 +300,18 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 - **`call` CLI**：`--catchup` 才启用；`--catchup-headroom-ms`、`--catchup-trigger-ms`、`--catchup-stop-ms`、`--catchup-cooldown-ms`、`--catchup-low-dbfs`、`--catchup-emergency*`、`--no-catchup`；结束汇总打印 追赶激活 / 低能量丢帧 / 兜底次数与丢帧数。关闭时与 N6 逐字段一致。
 - **`replay_arrivals`**：新增 `C600`/`C800` presets（N6+catch-up）与 `--catchup`、`--catchup-headroom-ms`；`--config` 增加 `catchup/headroom/trigger/stop/confirm/cooldown/low_dbfs/emergency/emergency_excess/emergency_hold`。表格新增 catch-up 计数列，以及两列缓冲指标：`>target+100ms`（缓冲超过 target+100 ms 的累计时长）、`backlog max`（一次积压从首次 `buffered>target` 到回到 ≤target 的最长时长；`--verbose` 另列未回落数）。`N6` 为默认 preset，`G0` 仍可复现旧基线。
 - 仍不提交真实语音 trace（`*.arrivals.csv` 已 gitignore）；日志/文档不写服务器地址或管理员码。
+
+
+## 6a C1：控制连接 + UDP 媒体自动重连
+
+- **阈值（`ycall_core::ReconnectPolicy` 默认）**：控制应用层 Ping 5 s，15 s 无任何服务端响应判控制断开；UDP/媒体 3 s 无有效下行起每秒行显示 `连接不稳（Ns 无下行）`（不重连），12 s 无任何 AEAD 有效下行（PONG/AUDIO）才重建媒体；真实 UDP/控制 IO 错误（如 10054）立即触发。
+- **退避/预算**：第 1 次 1 s，之后 2/4/5/5… s，±20% 抖动；总预算 60 s。首次连接失败不自动重试；只有成功 Welcome 后才启用自动重连。重连期间 `Connection::send` 返回“正在重连，请稍后”；服务端 `End`（踢/封禁/被替换等）是终态，不重试；C1 阶段旧会话仍占用 UID 时的“已在另一客户端连接”拒绝会按旧规则重试。
+- **通话行为**：`CallPhase::Reconnecting`；保持采集/播放设备与播放环运行（ticker 输出静音，不 flush 环）；保留 Opus 编码器与发送 seq/ts 单调性（断开期间抓帧只推进序号、不清零；重连时丢弃旧 pre-roll）；重连成功用新的 `Voice`/`VoiceEndpoint`/Noise NK/UDP 会话与 `Controls{true,true}`，丢弃旧 Mixer/jitter/RTT 状态并重新预热；仅 UDP 断时只重建媒体，不重连控制 WebSocket。
+- **CLI**：`call` 新增 `--no-reconnect`、`--reconnect-timeout-ms N`（默认 60000）；启动打印重连参数；每秒行在 Reconnecting 时打印 `重连中（第 N 次，已 X s）`，Live 且 3 s 无下行追加 `连接不稳（Ns 无下行）`；UTC 事件 `reconnect_start` / `reconnect_ok` / `reconnect_giveup`；结束汇总重连次数/媒体重建/累计中断。客户端日志不输出服务器地址（启动行已脱敏）。
+- **C1 尚未发送 `reconnect=true`**：`Challenge` 无该能力时 Auth 保持旧形状；S2 服务端接管与 C2 启用见后续步骤。
+- **测试**：新增 `tests/call.rs` ignored（需 `YCALL_SERVER_BIN`，FakeAudio，不占声卡）：
+  - `server_restart_reconnects_call_over_real_server`
+  - `clean_control_drop_reconnects_call_over_real_server`
+  - `udp_only_outage_rebuilds_media_without_control_reconnect`
+  - `reconnect_gives_up_after_short_budget`
+  以及 `ycall-core/tests/reconnect.rs::initial_connection_failure_is_not_retried`、重连策略/状态机/预滚单测。运行：`$env:YCALL_SERVER_BIN='<server.exe>'; cargo test -p ycall-voice --test call -- --ignored --nocapture reconnect`。

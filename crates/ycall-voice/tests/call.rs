@@ -11,14 +11,14 @@
 //! assert exactly what A sends and inject packets towards A.
 
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket as StdUdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use ycall_core::{
-    Bookmark, ChannelKind, Command as CoreCommand, Connection, Identity, KeyProtection, Status,
-    bookmark_options, platform,
+    Bookmark, ChannelKind, Command as CoreCommand, Connection, Identity, KeyProtection,
+    ReconnectPolicy, Status, bookmark_options, platform,
 };
 use ycall_voice::{
     AudioFrame, CallAudio, CallConfig, CallPhase, FRAME_SAMPLES, FakeAudio, JitterBuffer,
@@ -36,9 +36,35 @@ impl KeyProtection for PlainProtection {
 }
 static PLAIN_PROTECTION: PlainProtection = PlainProtection;
 
+#[derive(Clone, Default)]
+struct ServerOptions {
+    extra_origins: Vec<String>,
+    public_ip: Option<String>,
+    media_port: Option<u16>,
+}
+
 struct Server {
     child: Child,
     tcp_port: u16,
+    media_port: u16,
+    directory: PathBuf,
+    options: ServerOptions,
+    binary: PathBuf,
+}
+impl Server {
+    /// Kill and respawn the server with the same ports/database.
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = spawn_server(
+            &self.binary,
+            self.tcp_port,
+            self.media_port,
+            &self.directory,
+            &self.options,
+        );
+        wait_server(self.tcp_port);
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -63,9 +89,59 @@ fn free_udp_port() -> u16 {
 }
 
 #[allow(clippy::zombie_processes)] // the Child is owned by `Server`, whose Drop kills and waits
+fn spawn_server(
+    binary: &Path,
+    tcp_port: u16,
+    media_port: u16,
+    directory: &Path,
+    options: &ServerOptions,
+) -> Child {
+    let mut allowed = vec![
+        format!("http://127.0.0.1:{tcp_port}"),
+        "http://127.0.0.1:5173".to_owned(),
+    ];
+    allowed.extend(options.extra_origins.iter().cloned());
+    let mut origins = vec![format!("http://127.0.0.1:{tcp_port}")];
+    origins.extend(options.extra_origins.iter().cloned());
+    let mut command = ProcCommand::new(binary);
+    command
+        .env("YCALL_BIND", format!("127.0.0.1:{tcp_port}"))
+        .env("YCALL_DATABASE", directory.join("ycall.sqlite3"))
+        .env("YCALL_ALLOWED_ORIGINS", allowed.join(","))
+        .env("YCALL_SERVER_ORIGINS", origins.join(","))
+        .env("YCALL_MEDIA_BIND", "127.0.0.1")
+        .env("YCALL_MEDIA_PORT", media_port.to_string())
+        .env("RUST_LOG", "ycall_server=error")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(public_ip) = &options.public_ip {
+        command.env("YCALL_PUBLIC_IP", public_ip);
+    }
+    command.spawn().expect("spawn ycall-server")
+}
+
+fn wait_server(tcp_port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let address: SocketAddr = format!("127.0.0.1:{tcp_port}").parse().unwrap();
+    loop {
+        if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "server did not start listening");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[allow(clippy::zombie_processes)]
 fn start_server() -> Server {
-    let binary = std::env::var("YCALL_SERVER_BIN")
-        .expect("YCALL_SERVER_BIN must point to a built feat/voice-v2 ycall-server executable");
+    start_server_with(ServerOptions::default())
+}
+
+fn start_server_with(options: ServerOptions) -> Server {
+    let binary: PathBuf = std::env::var("YCALL_SERVER_BIN")
+        .expect("YCALL_SERVER_BIN must point to a built feat/voice-v2 ycall-server executable")
+        .into();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -73,34 +149,134 @@ fn start_server() -> Server {
     let directory: PathBuf = std::env::temp_dir().join(format!("ycall-call-server-{nanos}"));
     std::fs::create_dir_all(&directory).unwrap();
     let tcp_port = free_tcp_port();
-    let media_port = free_udp_port();
-    let child = ProcCommand::new(&binary)
-        .env("YCALL_BIND", format!("127.0.0.1:{tcp_port}"))
-        .env("YCALL_DATABASE", directory.join("ycall.sqlite3"))
-        .env(
-            "YCALL_ALLOWED_ORIGINS",
-            format!("http://127.0.0.1:{tcp_port},http://127.0.0.1:5173"),
-        )
-        .env(
-            "YCALL_SERVER_ORIGINS",
-            format!("http://127.0.0.1:{tcp_port}"),
-        )
-        .env("YCALL_MEDIA_BIND", "127.0.0.1")
-        .env("YCALL_MEDIA_PORT", media_port.to_string())
-        .env("RUST_LOG", "ycall_server=error")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn ycall-server");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let address: SocketAddr = format!("127.0.0.1:{tcp_port}").parse().unwrap();
-    loop {
-        if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
-            return Server { child, tcp_port };
+    let media_port = options.media_port.unwrap_or_else(free_udp_port);
+    let child = spawn_server(&binary, tcp_port, media_port, &directory, &options);
+    wait_server(tcp_port);
+    Server {
+        child,
+        tcp_port,
+        media_port,
+        directory,
+        options,
+        binary,
+    }
+}
+
+/// Minimal TCP relay used to simulate a clean control-connection loss.
+struct ControlRelay {
+    port: u16,
+    blocked: tokio::sync::watch::Sender<bool>,
+    _task: tokio::task::JoinHandle<()>,
+}
+impl ControlRelay {
+    fn set_blocked(&self, blocked: bool) {
+        let _ = self.blocked.send(blocked);
+    }
+}
+impl Drop for ControlRelay {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
+async fn start_control_relay(port: u16, target: SocketAddr) -> ControlRelay {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (blocked, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                break;
+            };
+            let mut rx = rx.clone();
+            if *rx.borrow() {
+                drop(client);
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let mut client = client;
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                    _ = async {
+                        loop {
+                            if rx.changed().await.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                    } => {}
+                }
+            });
         }
-        assert!(Instant::now() < deadline, "server did not start listening");
-        std::thread::sleep(Duration::from_millis(100));
+    });
+    ControlRelay {
+        port,
+        blocked,
+        _task: task,
+    }
+}
+
+/// Loopback UDP relay: client → `relay_addr` → server UDP port. Dropping
+/// datagrams here breaks media without touching the control WebSocket.
+struct UdpRelay {
+    blocked: Arc<AtomicBool>,
+    _task: tokio::task::JoinHandle<()>,
+}
+impl UdpRelay {
+    fn set_blocked(&self, blocked: bool) {
+        self.blocked.store(blocked, Ordering::Relaxed);
+    }
+}
+impl Drop for UdpRelay {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
+async fn start_udp_relay(relay_addr: SocketAddr, server_addr: SocketAddr) -> UdpRelay {
+    let socket = tokio::net::UdpSocket::bind(relay_addr).await.unwrap();
+    let blocked = Arc::new(AtomicBool::new(false));
+    let blocked_task = blocked.clone();
+    let task = tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        let mut client: Option<SocketAddr> = None;
+        loop {
+            let Ok((len, source)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            if blocked_task.load(Ordering::Relaxed) {
+                continue;
+            }
+            if source == server_addr {
+                if let Some(client) = client {
+                    let _ = socket.send_to(&buffer[..len], client).await;
+                }
+            } else {
+                client = Some(source);
+                let _ = socket.send_to(&buffer[..len], server_addr).await;
+            }
+        }
+    });
+    UdpRelay {
+        blocked,
+        _task: task,
+    }
+}
+
+fn fast_reconnect_policy() -> ReconnectPolicy {
+    ReconnectPolicy {
+        initial_delay_ms: 100,
+        max_delay_ms: 300,
+        total_timeout_ms: 6_000,
+        jitter_percent: 0,
+        control_ping_ms: 100,
+        control_timeout_ms: 1_000,
+        media_unstable_ms: 200,
+        media_timeout_ms: 1_500,
+        ..ReconnectPolicy::default()
     }
 }
 
@@ -134,6 +310,15 @@ async fn connect_client(
     directory: PathBuf,
     nickname: &str,
 ) -> (Arc<Connection>, Identity) {
+    connect_client_policy(port, directory, nickname, ReconnectPolicy::default()).await
+}
+
+async fn connect_client_policy(
+    port: u16,
+    directory: PathBuf,
+    nickname: &str,
+    policy: ReconnectPolicy,
+) -> (Arc<Connection>, Identity) {
     std::fs::create_dir_all(&directory).unwrap();
     let identity = Identity::load(&directory, &PLAIN_PROTECTION).unwrap();
     let bookmark = Bookmark {
@@ -142,8 +327,9 @@ async fn connect_client(
         ..Default::default()
     };
     let options = bookmark_options(&bookmark, platform()).unwrap();
-    let connection =
-        Arc::new(Connection::start_with(directory, options, &PLAIN_PROTECTION).unwrap());
+    let connection = Arc::new(
+        Connection::start_with_policy(directory, options, &PLAIN_PROTECTION, policy).unwrap(),
+    );
     wait_status(&connection, "welcome", |status| {
         status.phase == "connected" && status.snapshot.is_some()
     })
@@ -768,6 +954,329 @@ async fn vad_pre_roll_hangover_and_new_speech_segment_over_real_server() {
 
     call.stop();
     session_b.close();
+}
+
+async fn start_single_reconnect_call(
+    port: u16,
+    policy: ReconnectPolicy,
+) -> (Arc<Connection>, VoiceCall, FakeAudio) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("ycall-reconnect-{nanos}"));
+    let (connection, identity) = connect_client_policy(port, directory, "alice", policy).await;
+    let _channel = join_voice(&connection).await;
+    connection
+        .send(CoreCommand::Voice {
+            request: "call-reconnect".into(),
+        })
+        .unwrap();
+    let fake = FakeAudio::new();
+    let fake_for_call = fake.clone();
+    let call = VoiceCall::start(
+        connection.clone(),
+        identity,
+        CallConfig {
+            reconnect: policy,
+            // These reconnect tests do not feed a continuous fake microphone;
+            // keep the device-stall watchdog out of the short protocol test.
+            device_stall_timeout: Duration::from_secs(30),
+            device_stall_grace: Duration::from_secs(30),
+            ..CallConfig::default()
+        },
+        move || Ok::<FakeAudio, String>(fake_for_call.clone()),
+    )
+    .expect("VoiceCall::start");
+    call.wait_live(Duration::from_secs(20))
+        .expect("initial VoiceCall Live");
+    (connection, call, fake)
+}
+
+async fn wait_for_call_phase(
+    call: &VoiceCall,
+    what: &str,
+    timeout: Duration,
+    predicate: impl Fn(CallPhase) -> bool,
+) -> CallPhase {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let phase = call.phase();
+        if predicate(phase) {
+            return phase;
+        }
+        assert!(
+            !matches!(phase, CallPhase::Failed | CallPhase::Stopped),
+            "{what}: call ended early: {:?}",
+            call.last_error()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "{what}: timeout waiting for phase, current={phase:?}, stats={:?}",
+            call.stats()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_fresh_rtt(call: &VoiceCall, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if call.stats().rtt.is_some_and(|rtt| rtt.is_fresh()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "RTT did not become fresh after reconnect: {:?}",
+            call.stats().rtt
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built server; uses FakeAudio; C1 reconnect"]
+async fn server_restart_reconnects_call_over_real_server() {
+    let mut server = start_server();
+    let policy = fast_reconnect_policy();
+    let (connection, call, _fake) = start_single_reconnect_call(server.tcp_port, policy).await;
+    let before = wait_status(&connection, "initial status", |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    let generation_before = before.generation;
+    assert_eq!(generation_before, 1);
+
+    server.restart();
+    // Recovery can be so fast that a 20 ms poll misses Reconnecting; wait for
+    // the observable recovery counter instead.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let stats = call.stats();
+        if stats.phase == CallPhase::Live && stats.reconnect_successes >= 1 {
+            break;
+        }
+        assert!(
+            !matches!(stats.phase, CallPhase::Failed | CallPhase::Stopped),
+            "server restart ended call: {:?}",
+            call.last_error()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "server restart did not reconnect: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = wait_status(&connection, "control reconnected", |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert!(
+        after.generation > generation_before,
+        "control generation must advance on server restart"
+    );
+    wait_for_fresh_rtt(&call, Duration::from_secs(5)).await;
+    let stats = call.stats();
+    assert_eq!(stats.phase, CallPhase::Live);
+    assert!(stats.reconnect_successes >= 1, "{stats:?}");
+    assert!(stats.media_rehandshakes >= 1, "{stats:?}");
+    assert!(stats.reconnect_attempts >= 1, "{stats:?}");
+    assert!(stats.reconnect.is_none(), "{stats:?}");
+    assert!(call.last_error().is_none(), "{:?}", call.last_error());
+    call.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built server; uses FakeAudio; C1 reconnect"]
+async fn clean_control_drop_reconnects_call_over_real_server() {
+    let relay_port = free_tcp_port();
+    let server = start_server_with(ServerOptions {
+        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        ..ServerOptions::default()
+    });
+    let relay = start_control_relay(
+        relay_port,
+        format!("127.0.0.1:{}", server.tcp_port).parse().unwrap(),
+    )
+    .await;
+    let policy = fast_reconnect_policy();
+    let (connection, call, _fake) = start_single_reconnect_call(relay.port, policy).await;
+    let before = wait_status(&connection, "relay status", |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    let generation_before = before.generation;
+
+    relay.set_blocked(true);
+    wait_for_call_phase(
+        &call,
+        "clean drop reconnect",
+        Duration::from_secs(3),
+        |phase| phase == CallPhase::Reconnecting,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    relay.set_blocked(false);
+    wait_for_call_phase(
+        &call,
+        "clean drop recovered",
+        Duration::from_secs(10),
+        |phase| phase == CallPhase::Live,
+    )
+    .await;
+    let after = wait_status(&connection, "relay reconnected", |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert!(after.generation > generation_before);
+    wait_for_fresh_rtt(&call, Duration::from_secs(5)).await;
+    let stats = call.stats();
+    assert_eq!(stats.phase, CallPhase::Live);
+    assert!(stats.reconnect_successes >= 1, "{stats:?}");
+    assert!(stats.media_rehandshakes >= 1, "{stats:?}");
+    assert!(stats.reconnect.is_none(), "{stats:?}");
+    assert!(call.last_error().is_none(), "{:?}", call.last_error());
+    call.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built server; uses FakeAudio; C1 reconnect"]
+async fn udp_only_outage_rebuilds_media_without_control_reconnect() {
+    let media_port = free_udp_port();
+    let server = start_server_with(ServerOptions {
+        public_ip: Some("127.0.0.2".into()),
+        media_port: Some(media_port),
+        ..ServerOptions::default()
+    });
+    let relay_addr: SocketAddr = format!("127.0.0.2:{media_port}").parse().unwrap();
+    let server_media: SocketAddr = format!("127.0.0.1:{media_port}").parse().unwrap();
+    let relay = start_udp_relay(relay_addr, server_media).await;
+    let policy = fast_reconnect_policy();
+    let (connection, call, _fake) = start_single_reconnect_call(server.tcp_port, policy).await;
+    let before = wait_status(&connection, "udp relay status", |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    let generation_before = before.generation;
+
+    relay.set_blocked(true);
+    let mut saw_unstable = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let reason = loop {
+        let stats = call.stats();
+        if stats.phase == CallPhase::Live && stats.downlink_silence_ms >= policy.media_unstable_ms {
+            saw_unstable = true;
+        }
+        if stats.phase == CallPhase::Reconnecting {
+            break stats
+                .reconnect
+                .as_ref()
+                .map(|info| info.reason.clone())
+                .unwrap_or_default();
+        }
+        assert!(
+            !matches!(stats.phase, CallPhase::Failed | CallPhase::Stopped),
+            "UDP-only outage ended call: {:?}",
+            call.last_error()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "UDP-only outage did not trigger media reconnect: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        saw_unstable,
+        "3 s warning state was not observed (test threshold 200 ms)"
+    );
+    assert!(
+        reason.contains("UDP"),
+        "unexpected reconnect reason: {reason:?}"
+    );
+
+    relay.set_blocked(false);
+    wait_for_call_phase(
+        &call,
+        "UDP-only recovered",
+        Duration::from_secs(8),
+        |phase| phase == CallPhase::Live,
+    )
+    .await;
+    let after = wait_status(&connection, "udp relay still connected", |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(
+        after.generation, generation_before,
+        "UDP-only outage must not reconnect the control WebSocket"
+    );
+    wait_for_fresh_rtt(&call, Duration::from_secs(5)).await;
+    let stats = call.stats();
+    assert_eq!(stats.phase, CallPhase::Live);
+    assert!(stats.reconnect_successes >= 1, "{stats:?}");
+    assert!(stats.media_rehandshakes >= 1, "{stats:?}");
+    assert!(stats.reconnect.is_none(), "{stats:?}");
+    assert!(call.last_error().is_none(), "{:?}", call.last_error());
+    call.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built server; uses FakeAudio; C1 reconnect"]
+async fn reconnect_gives_up_after_short_budget() {
+    let relay_port = free_tcp_port();
+    let server = start_server_with(ServerOptions {
+        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        ..ServerOptions::default()
+    });
+    let relay = start_control_relay(
+        relay_port,
+        format!("127.0.0.1:{}", server.tcp_port).parse().unwrap(),
+    )
+    .await;
+    let policy = ReconnectPolicy {
+        total_timeout_ms: 600,
+        initial_delay_ms: 100,
+        max_delay_ms: 200,
+        jitter_percent: 0,
+        control_ping_ms: 100,
+        control_timeout_ms: 400,
+        media_unstable_ms: 200,
+        media_timeout_ms: 800,
+        ..ReconnectPolicy::default()
+    };
+    let (connection, call, _fake) = start_single_reconnect_call(relay.port, policy).await;
+    relay.set_blocked(true);
+    wait_for_call_phase(&call, "budget reclaim", Duration::from_secs(4), |phase| {
+        phase == CallPhase::Reconnecting
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if call.phase() == CallPhase::Failed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "short reconnect budget did not give up: phase={:?} stats={:?}",
+            call.phase(),
+            call.stats()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stats = call.stats();
+    assert_eq!(stats.phase, CallPhase::Failed);
+    assert!(stats.reconnect_giveups >= 1, "{stats:?}");
+    assert!(stats.reconnect.is_none(), "{stats:?}");
+    assert!(
+        call.last_error()
+            .as_deref()
+            .is_none_or(|error| error.contains("重连")),
+        "unexpected give-up error: {:?}",
+        call.last_error()
+    );
+    relay.set_blocked(false);
+    let _ = connection;
+    call.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

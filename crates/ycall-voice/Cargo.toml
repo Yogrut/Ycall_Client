@@ -8,7 +8,7 @@ license = "MIT"
 ycall-core = { path = "../ycall-core" }
 snow = "0.10.0"
 opus-codec = "=0.2.0"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 
