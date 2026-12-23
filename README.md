@@ -315,3 +315,14 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
   - `udp_only_outage_rebuilds_media_without_control_reconnect`
   - `reconnect_gives_up_after_short_budget`
   以及 `ycall-core/tests/reconnect.rs::initial_connection_failure_is_not_retried`、重连策略/状态机/预滚单测。运行：`$env:YCALL_SERVER_BIN='<server.exe>'; cargo test -p ycall-voice --test call -- --ignored --nocapture reconnect`。
+
+
+## 6a C2：客户端启用 S2 重连接管（能力协商）
+
+- **能力协商**：`Connection` 重连握手读取 `Challenge.reconnect == true` 才在 `Auth` 附带 `reconnect: true`；S1/无能力服务端仍走 C1 旧形状（不发字段、旧会话残留时按旧规则重试）。本能力门控代码在 C1 已埋入，C2 在 S2 服务端上启用并验证。
+- **接管时行为**：连接重建成功后若本次带 `reconnect` 标志，客户端**跳过初始 `Controls{send:false,receive:false}`**，以保留服务端继承的旧会话运行态（send/receive/priority/slot/频道/昵称等）；`VoiceCall` 随后的媒体重建仍会主动发送 `Voice`、新 Noise 握手与 `Controls{send:true,receive:true}`，并用新 `VoiceEndpoint`/UDP 会话重新预热 jitter/RTT/Mixer。旧控制连接收到 `End`（被替换）属预期，不再进入重试；普通重复登录（无 `reconnect` 标志）仍被服务端拒绝。
+- **验证**：`tests/call.rs` 新增 ignored（需 S2 服务端 + `YCALL_SERVER_BIN`）：
+  - `raw_connection_takeover_skips_initial_controls`：用 `FreezeRelay` 冻结并保持旧 TCP 打开（服务端仍保留旧会话），raw `Connection` 重连接管后快照仍为该 UID `send/receive=true`，证明未重发初始 `false/false`。
+  - `reconnect_takeover_recovers_while_old_control_socket_remains_open`：同样冻结旧 TCP，`VoiceCall` 重新接管并回到 Live/新 RTT；`reconnect_total_ms < 6 s`，说明不是等 30 s 读超时后旧会话自然清理。
+  另：C1 的 4 个重连测试在 S2 服务端二进制上继续通过；`voice_call_audio_mute_deafen_and_stop_over_real_server` 等既有真实服务端回归通过。
+- **构建**：以 C2 源码 Release 重建 `call-5e.exe` 并同步两端（见交付记录）；不 push。

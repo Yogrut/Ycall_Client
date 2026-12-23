@@ -16,6 +16,7 @@ use std::process::{Child, Command as ProcCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ycall_core::{
     Bookmark, ChannelKind, Command as CoreCommand, Connection, Identity, KeyProtection,
     ReconnectPolicy, Status, bookmark_options, platform,
@@ -262,6 +263,102 @@ async fn start_udp_relay(relay_addr: SocketAddr, server_addr: SocketAddr) -> Udp
     });
     UdpRelay {
         blocked,
+        _task: task,
+    }
+}
+
+/// TCP relay that can *freeze* existing connections: it stops forwarding but
+/// keeps both TCP halves open, so the server never sees the old client's FIN
+/// and retains the stale same-UID session. New connections are refused while
+/// frozen and forwarded again after unfreeze.
+struct FreezeRelay {
+    port: u16,
+    paused: tokio::sync::watch::Sender<bool>,
+    _task: tokio::task::JoinHandle<()>,
+}
+impl FreezeRelay {
+    fn set_paused(&self, paused: bool) {
+        let _ = self.paused.send(paused);
+    }
+}
+impl Drop for FreezeRelay {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
+}
+
+async fn start_freeze_relay(port: u16, target: SocketAddr) -> FreezeRelay {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (paused, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                break;
+            };
+            let mut rx = rx.clone();
+            if *rx.borrow() {
+                // Frozen: refuse new control connections until the test reopens.
+                drop(client);
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let mut to_server = [0u8; 8192];
+                let mut to_client = [0u8; 8192];
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            if *rx.borrow() {
+                                // Keep all four halves alive but forward nothing.
+                                // This models an old TCP connection that the
+                                // server still considers open (residual session).
+                                let _keep = (
+                                    &mut client_read,
+                                    &mut client_write,
+                                    &mut server_read,
+                                    &mut server_write,
+                                );
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        read = client_read.read(&mut to_server) => {
+                            match read {
+                                Ok(0) | Err(_) => break,
+                                Ok(count) => {
+                                    if server_write.write_all(&to_server[..count]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        read = server_read.read(&mut to_client) => {
+                            match read {
+                                Ok(0) | Err(_) => break,
+                                Ok(count) => {
+                                    if client_write.write_all(&to_client[..count]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    FreezeRelay {
+        port,
+        paused,
         _task: task,
     }
 }
@@ -1276,6 +1373,177 @@ async fn reconnect_gives_up_after_short_budget() {
     );
     relay.set_blocked(false);
     let _ = connection;
+    call.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs S2 YCALL_SERVER_BIN; proves C2 reconnect takeover while the stale control socket stays open"]
+async fn raw_connection_takeover_skips_initial_controls() {
+    let relay_port = free_tcp_port();
+    let server = start_server_with(ServerOptions {
+        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        ..ServerOptions::default()
+    });
+    let relay = start_freeze_relay(
+        relay_port,
+        format!("127.0.0.1:{}", server.tcp_port).parse().unwrap(),
+    )
+    .await;
+    let policy = fast_reconnect_policy();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("ycall-takeover-raw-{nanos}"));
+    let (connection, identity) =
+        connect_client_policy(relay.port, directory, "alice", policy).await;
+    connection
+        .send(CoreCommand::Controls {
+            request: "controls-on".into(),
+            send: true,
+            receive: true,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut enabled = false;
+    while Instant::now() < deadline {
+        if let Some(status) = connection.status_since(0)
+            && status.phase == "connected"
+            && let Some(snapshot) = &status.snapshot
+            && let Some(member) = snapshot.members.iter().find(|m| m.uid == identity.uid)
+            && !member.input_muted
+            && !member.output_muted
+        {
+            enabled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        enabled,
+        "Controls send/receive=true must be observable first"
+    );
+    let generation_before = connection.status_since(0).unwrap().generation;
+
+    relay.set_paused(true);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(status) = connection.status_since(0) {
+            if status.phase == "reconnecting" {
+                break;
+            }
+            assert!(
+                status.phase != "disconnected",
+                "connection gave up on frozen socket: {}",
+                status.message
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "control keepalive did not detect the frozen socket"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The relay keeps the old server-side TCP open, so the server still has
+    // the stale session until Auth.reconnect takes it over.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    relay.set_paused(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let generation_after = loop {
+        if let Some(status) = connection.status_since(0) {
+            if status.phase == "disconnected" {
+                panic!("takeover reconnect failed: {}", status.message);
+            }
+            if status.phase == "connected" && status.generation > generation_before {
+                break status.generation;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "takeover did not complete while old control socket stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // If C2 mistakenly sent initial Controls{false,false} after the takeover,
+    // the server would clear the inherited send/receive flags and snapshot it.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let status = connection.status_since(0).unwrap();
+    assert_eq!(status.generation, generation_after);
+    let snapshot = status.snapshot.as_ref().expect("takeover snapshot");
+    let member = snapshot
+        .members
+        .iter()
+        .find(|member| member.uid == identity.uid)
+        .expect("own member after takeover");
+    assert!(
+        !member.input_muted,
+        "C2 takeover must inherit send=true and skip initial Controls{{false,false}}"
+    );
+    assert!(
+        !member.output_muted,
+        "C2 takeover must inherit receive=true and skip initial Controls{{false,false}}"
+    );
+    drop(connection);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs S2 YCALL_SERVER_BIN; C2 VoiceCall takeover while the stale control socket remains open"]
+async fn reconnect_takeover_recovers_while_old_control_socket_remains_open() {
+    let relay_port = free_tcp_port();
+    let server = start_server_with(ServerOptions {
+        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        ..ServerOptions::default()
+    });
+    let relay = start_freeze_relay(
+        relay_port,
+        format!("127.0.0.1:{}", server.tcp_port).parse().unwrap(),
+    )
+    .await;
+    let policy = fast_reconnect_policy();
+    let (connection, call, _fake) = start_single_reconnect_call(relay.port, policy).await;
+    let before = wait_status(&connection, "pre-freeze status", |status| {
+        status.phase == "connected" && status.snapshot.is_some()
+    })
+    .await;
+    let generation_before = before.generation;
+
+    relay.set_paused(true);
+    wait_for_call_phase(
+        &call,
+        "takeover reconnect",
+        Duration::from_secs(4),
+        |phase| phase == CallPhase::Reconnecting,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    relay.set_paused(false);
+    wait_for_call_phase(
+        &call,
+        "takeover recovered",
+        Duration::from_secs(10),
+        |phase| phase == CallPhase::Live,
+    )
+    .await;
+    let after = wait_status(&connection, "takeover connected", |status| {
+        status.phase == "connected" && status.snapshot.is_some()
+    })
+    .await;
+    assert!(
+        after.generation > generation_before,
+        "takeover must establish a new control generation"
+    );
+    wait_for_fresh_rtt(&call, Duration::from_secs(5)).await;
+    let stats = call.stats();
+    assert_eq!(stats.phase, CallPhase::Live);
+    assert!(stats.reconnect_successes >= 1, "{stats:?}");
+    assert!(stats.media_rehandshakes >= 1, "{stats:?}");
+    assert!(stats.reconnect.is_none(), "{stats:?}");
+    assert!(
+        stats.reconnect_total_ms < 6_000,
+        "takeover should not wait for the server's 30 s read timeout: {stats:?}"
+    );
+    assert!(call.last_error().is_none(), "{:?}", call.last_error());
     call.stop();
 }
 
