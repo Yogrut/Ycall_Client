@@ -544,7 +544,9 @@ async fn run_async() -> Result<(), String> {
     }
     println!("==== Ycall 语音通话（5b CLI，直连语音服务端）====");
     println!("⚠ 请戴耳机：本示例使用麦克风和输出设备，外放可能啸叫/回声。");
-    println!("服务器: {}", args.server);
+    // The cloud launcher tees console output into a log file. Do not persist
+    // the server's address (it may be a public IP); show only that it was given.
+    println!("服务器: <已输入>");
     println!("频道: {}", args.channel);
     println!("昵称: {}", args.nickname);
     match (&args.input_device, &args.output_device) {
