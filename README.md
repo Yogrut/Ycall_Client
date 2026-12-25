@@ -293,12 +293,12 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 
 > 以上 5d-2a 等章节描述的是当时行为；5e 起以下默认生效。
 
-- **默认 `JitterConfig`（N6）**：直方图目标 `q=0.95`、`slow=0.999`、`fast=0.99`、`min_packets=100`、`base/min/max=60/60/120`；seq 跳变 ≥5 帧开启 warm-up（前 4 包不进抖动估计）；`end_grace_ms=60`；`max_buffer_ms=500`；**catch-up 默认关闭**（`catchup.enabled=false`）。旧基线 `G0`（EWMA、max 200、无 warm-up/end-grace）与 `N0`–`N6`、`C600`、`C800` 仍作为 replay presets 保留。
-- **4a 追赶（仅 `--catchup` / `catchup=on` / `C600`/`C800` 启用）**：`excess_ms = buffered_ms − target_delay_ms`；`trigger=80 ms`（4 帧，1 tick 确认）→ `Active`，`stop=40 ms`（2 帧）→ `Cooldown 200 ms`。`Active` 时，若当前帧为 `Frame` 且 RMS < **−40 dBFS**、下一帧已缓冲且**已 due**，则丢弃当前帧并在同一 tick 播下一帧（消费 2 帧、输出 1 帧）；不提前播放、不改 due 调度、不做时间伸缩（4b 才做 WSOLA）；`played` 只计实际输出帧，`catchup_dropped_frames` 单列。
+- **默认 `JitterConfig`（N6）**：直方图目标 `q=0.95`、`slow=0.999`、`fast=0.99`、`min_packets=100`、`base/min/max=60/60/120`；seq 跳变 ≥5 帧开启 warm-up（前 4 包不进抖动估计）；`end_grace_ms=60`；`max_buffer_ms=500`；**catch-up 默认开启**（`catchup.enabled=true`，默认 headroom 300 → 800 ms 软上限；`--no-catchup` 关闭）。旧基线 `G0`（EWMA、max 200、无 warm-up/end-grace，catch-up 关）、`N0`–`N5`（target-only，catch-up 关）与 `C600`（headroom 100）、`C800`（N6/headroom 300 兼容别名）仍作为 replay presets 保留。
+- **4a 追赶（默认开启；`--no-catchup` / `catchup=off` 关闭；`--catchup` 保留兼容）**：`excess_ms = buffered_ms − target_delay_ms`；`trigger=80 ms`（4 帧，1 tick 确认）→ `Active`，`stop=40 ms`（2 帧）→ `Cooldown 200 ms`。`Active` 时，若当前帧为 `Frame` 且 RMS < **−40 dBFS**、下一帧已缓冲且**已 due**，则丢弃当前帧并在同一 tick 播下一帧（消费 2 帧、输出 1 帧）；不提前播放、不改 due 调度、不做时间伸缩（4b 才做 WSOLA）；`played` 只计实际输出帧，`catchup_dropped_frames` 单列。
 - **软上限**：启用 catch-up 时 buffer 有效上限 = `max_buffer_ms + overflow_headroom_ms`（默认 headroom 300 → 800 ms/40 帧；`C600`=100→600 ms/30 帧）；仅超过软上限才按旧逻辑丢最老包并计 `overflow_dropped`。
 - **紧急兜底（默认开）**：`excess_ms > 240` 且持续 >1 s 期间无低能量丢帧 → 丢最老包直到 `buffered ≤ target + stop`（目标+40 ms），不是一次清空；开关 `catchup.emergency_enabled`（CLI `--catchup-emergency` / `--no-catchup-emergency`，replay `emergency=off`）；计数 `catchup_emergency_events` / `catchup_emergency_dropped_frames`。
-- **`call` CLI**：`--catchup` 才启用；`--catchup-headroom-ms`、`--catchup-trigger-ms`、`--catchup-stop-ms`、`--catchup-cooldown-ms`、`--catchup-low-dbfs`、`--catchup-emergency*`、`--no-catchup`；结束汇总打印 追赶激活 / 低能量丢帧 / 兜底次数与丢帧数。关闭时与 N6 逐字段一致。
-- **`replay_arrivals`**：新增 `C600`/`C800` presets（N6+catch-up）与 `--catchup`、`--catchup-headroom-ms`；`--config` 增加 `catchup/headroom/trigger/stop/confirm/cooldown/low_dbfs/emergency/emergency_excess/emergency_hold`。表格新增 catch-up 计数列，以及两列缓冲指标：`>target+100ms`（缓冲超过 target+100 ms 的累计时长）、`backlog max`（一次积压从首次 `buffered>target` 到回到 ≤target 的最长时长；`--verbose` 另列未回落数）。`N6` 为默认 preset，`G0` 仍可复现旧基线。
+- **`call` CLI**：默认开启 catch-up；`--no-catchup` 关闭（`--catchup` 保留兼容）；`--catchup-headroom-ms`、`--catchup-trigger-ms`、`--catchup-stop-ms`、`--catchup-cooldown-ms`、`--catchup-low-dbfs`、`--catchup-emergency*`；结束汇总打印 追赶激活 / 低能量丢帧 / 兜底次数与丢帧数。关闭后回到 target-only（25 帧硬上限、无 headroom/catch-up 计数）。
+- **`replay_arrivals`**：默认 preset N6 已含 catch-up；`C600`=N6/headroom 100，`C800`=N6 别名；`N0`–`N5` 与 `G0`–`G5` 保持 target-only。`--no-catchup` 给所有 entry 关闭、`--catchup` 保留兼容显式开启、`--catchup-headroom-ms` 覆盖软上限 headroom；`--config` 支持 `catchup/headroom/trigger/stop/confirm/cooldown/low_dbfs/emergency/emergency_excess/emergency_hold`。表格新增 catch-up 计数列，以及两列缓冲指标：`>target+100ms`（缓冲超过 target+100 ms 的累计时长）、`backlog max`（一次积压从首次 `buffered>target` 到回到 ≤target 的最长时长；`--verbose` 另列未回落数）。`G0` 仍可复现旧基线。
 - 仍不提交真实语音 trace（`*.arrivals.csv` 已 gitignore）；日志/文档不写服务器地址或管理员码。
 
 
@@ -326,3 +326,11 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
   - `reconnect_takeover_recovers_while_old_control_socket_remains_open`：同样冻结旧 TCP，`VoiceCall` 重新接管并回到 Live/新 RTT；`reconnect_total_ms < 6 s`，说明不是等 30 s 读超时后旧会话自然清理。
   另：C1 的 4 个重连测试在 S2 服务端二进制上继续通过；`voice_call_audio_mute_deafen_and_stop_over_real_server` 等既有真实服务端回归通过。
 - **构建**：以 C2 源码 Release 重建 `call-5e.exe` 并同步两端（见交付记录）；不 push。
+
+
+## 6a 收尾：catch-up 默认开启 / 启动入口合并
+
+- **默认开启**：`CatchupConfig::default().enabled = true`（`DEFAULT_CATCHUP_ENABLED`）；默认 `JitterConfig`（N6）与 `call` 默认均开启 4a 追赶（headroom 300 → 800 ms 软上限）。`--no-catchup` / `catchup=off` 关闭；`--catchup` 保留兼容显式开启。`legacy_ewma_config`（G0）显式关闭；replay `N0`–`N5` 与 `G0`–`G5` 保持 target-only（catch-up 关）；`N6` 为默认且含 catch-up；`C600`=headroom 100；`C800` 保留为 N6 兼容别名。
+- **`replay_arrivals`**：默认 N6 开启 catch-up；新增 `--no-catchup`（对所有 entry 关闭），`--catchup` 保留兼容，`--catchup-headroom-ms` 覆盖软上限；N0–N5/G0–G5 预设仍为 target-only。
+- **启动入口**：`cloud-call.cmd` 作为唯一双击入口；`cloud-call.ps1` 默认不再传 `--catchup`，`-NoCatchup` 传 `--no-catchup`，旧 `-Catchup` 参数保留兼容。两端 `cloud-call-catchup.cmd` 已删除并并入 `cloud-call.cmd`；两端 `cloud-call.ps1` 一致。
+- **测试/构建**：jitter/replay/call 默认值、presets 与 disabled 硬上限测试更新并通过；`call-5e.exe` Release 重建并同步两端（SHA-256 `F47B9DABDBEC3D24819410EEB4C6EC6B1394D0FFB5C1EA483DFBE2D182C6CDF9`）；启动冒烟确认默认 `catchup on（默认）`、`--no-catchup` 为 `catchup off（试验覆盖）`。

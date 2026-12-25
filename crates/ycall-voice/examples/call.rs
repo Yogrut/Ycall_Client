@@ -385,9 +385,9 @@ fn parse_args() -> Result<Args, String> {
                      \x20      [--jitter-target ewma|hist] [--jitter-quantile F] [--jitter-slow-forgetting F]\n\
                      \x20      [--jitter-fast-forgetting F] [--jitter-hist-min N] [--jitter-warmup-packets N]\n\
                      \x20      [--jitter-warmup-jump-frames N] [--jitter-end-grace-ms MS]\n\
-                     \x20      [--catchup] [--catchup-headroom-ms 300] [--catchup-trigger-ms 80]\n\
+                     \x20      [--catchup|--no-catchup（默认开）] [--catchup-headroom-ms 300] [--catchup-trigger-ms 80]\n\
                      \x20      [--catchup-stop-ms 40] [--catchup-cooldown-ms 200] [--catchup-low-dbfs -40]\n\
-                     \x20      [--catchup-emergency|--no-catchup-emergency] [--no-catchup]\n\
+                     \x20      [--catchup-emergency|--no-catchup-emergency]\n\
                      \x20      [--no-reconnect] [--reconnect-timeout-ms 60000]\n\
                      \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav] [--dump-arrivals FILE.csv]"
                 );

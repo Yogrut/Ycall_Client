@@ -641,14 +641,22 @@ pub fn replay_trace(
 pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
     let g0 = legacy_ewma_config();
     let n6 = JitterConfig::default();
+    // N0–N5 stay target-only A/B presets (catch-up off), matching their
+    // historical meaning; N6 is now the default and includes 4a catch-up.
+    let no_catchup = CatchupConfig {
+        enabled: false,
+        ..CatchupConfig::default()
+    };
     let n5 = JitterConfig {
         histogram_slow_forgetting: 0.9993,
+        catchup: no_catchup.clone(),
         ..n6.clone()
     };
     let n0 = JitterConfig {
         histogram_quantile: 0.97,
         max_delay_ms: 200,
         histogram_slow_forgetting: 0.9993,
+        catchup: no_catchup,
         ..n6.clone()
     };
     let c600 = JitterConfig {
@@ -727,10 +735,11 @@ pub fn replay_presets() -> Vec<(&'static str, JitterConfig)> {
         ),
         // N5 was the a1/b1 tuning candidate (q=0.95, max=120, slow=0.9993).
         ("N5", n5.clone()),
-        // N6 is now the approved default: q=0.95, max=120, slow=0.999.
+        // N6 is the approved default: q=0.95, max=120, slow=0.999, plus the
+        // default-on 4a catch-up (300 ms headroom).
         ("N6", n6),
-        // 4a catch-up soft-cap sweep: C600 = 600 ms (100 ms headroom),
-        // C800 = 800 ms (300 ms headroom); everything else is N6.
+        // 4a catch-up soft-cap sweep: C600 = 600 ms (100 ms headroom);
+        // C800 = 800 ms (300 ms headroom) is kept as an alias of N6.
         ("C600", c600),
         ("C800", c800),
     ]
@@ -1128,7 +1137,8 @@ mod tests {
         assert_eq!(default.max_delay_ms, 120);
         assert_eq!(default.warmup_packets, 4);
         assert_eq!(default.end_grace_ms, 60);
-        assert!(!default.catchup.enabled);
+        assert!(default.catchup.enabled, "catch-up is default on");
+        assert!(!parse_config_spec("catchup=off").unwrap().catchup.enabled);
         // invalid: min > base; factor out of range; unknown key
         assert!(parse_config_spec("base=40,min=60").is_err());
         assert!(parse_config_spec("factor=9").is_err());
@@ -1163,7 +1173,10 @@ mod tests {
             (n0.base_delay_ms, n0.min_delay_ms, n0.max_delay_ms),
             (60, 60, 200)
         );
-        // Catch-up (step 4a/4b) is not implemented / default off in this round.
+        assert!(
+            !n0.catchup.enabled,
+            "N0–N5 remain target-only presets with catch-up off"
+        );
 
         let n2 = get("N2");
         assert_eq!(n2.histogram_fast_forgetting, 0.0);
@@ -1178,6 +1191,7 @@ mod tests {
         assert_eq!(n5.max_delay_ms, 120);
         assert_eq!(n5.histogram_fast_forgetting, 0.99);
         assert_eq!(n5.target_mode, TargetMode::Histogram);
+        assert!(!n5.catchup.enabled);
         let n6 = get("N6");
         assert_eq!(n6.histogram_slow_forgetting, 0.999);
         assert_eq!(n6.histogram_quantile, 0.95);
@@ -1188,7 +1202,7 @@ mod tests {
             (4, 5, 60)
         );
         assert_eq!(n6, JitterConfig::default(), "N6 is the default");
-        assert!(!n6.catchup.enabled);
+        assert!(n6.catchup.enabled, "N6 default includes 4a catch-up");
         let n5 = get("N5");
         assert_eq!(n5.histogram_slow_forgetting, 0.9993);
         assert_eq!(n5.histogram_quantile, 0.95);
@@ -1199,6 +1213,7 @@ mod tests {
         assert!(c600.catchup.enabled && c800.catchup.enabled);
         assert_eq!(c600.catchup.overflow_headroom_ms, 100);
         assert_eq!(c800.catchup.overflow_headroom_ms, 300);
+        assert_eq!(c800, n6, "C800 is kept as an alias of the new N6 default");
         assert_eq!(c600.catchup.trigger_excess_ms, 80);
         assert_eq!(c600.catchup.stop_excess_ms, 40);
         assert_eq!(c600.catchup.cooldown_ms, 200);
@@ -1214,6 +1229,7 @@ mod tests {
         assert_eq!(g0.histogram_slow_forgetting, 0.9993);
         assert_eq!(g0.warmup_packets, 0);
         assert_eq!(g0.end_grace_ms, 0);
+        assert!(!g0.catchup.enabled, "G0 legacy keeps catch-up off");
     }
 
     #[test]
@@ -1271,7 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn catchup_disabled_matches_n6_field_by_field() {
+    fn catchup_disabled_ignores_tuning_fields_and_keeps_no_catchup_baseline() {
         let mut rows = make_rows(40, 20, 24, 50);
         rows.sort_by_key(|row| (row.arrival_us, row.seq));
         let trace = ArrivalTrace { rows };
@@ -1279,9 +1295,17 @@ mod tests {
             tail_ms: 600,
             ..ReplayOptions::default()
         };
-        let n6 = replay_trace(&trace, &JitterConfig::default(), &options).unwrap();
-        // Even with non-default catch-up tuning fields, enabled=false must be
-        // exactly N6: no headroom, no drops, no counters, same target metrics.
+        let default = JitterConfig::default();
+        let no_catchup = JitterConfig {
+            catchup: CatchupConfig {
+                enabled: false,
+                ..CatchupConfig::default()
+            },
+            ..default.clone()
+        };
+        let baseline = replay_trace(&trace, &no_catchup, &options).unwrap();
+        // Even with non-default catch-up tuning fields, enabled=false must
+        // keep the target-only baseline: no headroom, no drops, no counters.
         let off = JitterConfig {
             catchup: CatchupConfig {
                 enabled: false,
@@ -1290,11 +1314,11 @@ mod tests {
                 emergency_enabled: false,
                 ..CatchupConfig::default()
             },
-            ..JitterConfig::default()
+            ..default
         };
         let disabled = replay_trace(&trace, &off, &options).unwrap();
-        assert_eq!(n6, disabled);
-        let counts = n6[0].worst;
+        assert_eq!(baseline, disabled);
+        let counts = disabled[0].worst;
         assert_eq!(counts.catchup_activations, 0);
         assert_eq!(counts.catchup_dropped_frames, 0);
         assert_eq!(counts.catchup_emergency_events, 0);
@@ -1356,8 +1380,9 @@ mod tests {
 
     #[test]
     fn catchup_headroom_600_and_800_reduce_burst_overflow() {
-        // 35 high-energy frames all arrive at t=0: N6's 25-frame hard cap drops
-        // 10; C600 (30-frame soft cap) drops 5; C800 (40-frame soft cap) drops 0.
+        // 35 high-energy frames all arrive at t=0: target-only N5 (catch-up off,
+        // 25-frame hard cap) drops 10; C600 (30-frame soft cap) drops 5;
+        // N6/C800 (40-frame soft cap) drops 0.
         let payload = opus_payload();
         let rows: Vec<ArrivalRow> = (0..35u16)
             .map(|seq| ArrivalRow {
@@ -1382,12 +1407,16 @@ mod tests {
                 .map(|(_, config)| config.clone())
                 .unwrap()
         };
+        let n5 = &replay_trace(&trace, &get("N5"), &options).unwrap()[0];
         let n6 = &replay_trace(&trace, &get("N6"), &options).unwrap()[0];
         let c600 = &replay_trace(&trace, &get("C600"), &options).unwrap()[0];
         let c800 = &replay_trace(&trace, &get("C800"), &options).unwrap()[0];
-        assert_eq!(n6.worst.overflow, 10);
+        assert!(!get("N5").catchup.enabled);
+        assert_eq!(n5.worst.overflow, 10);
         assert_eq!(c600.worst.overflow, 5);
+        assert_eq!(n6.worst.overflow, 0);
         assert_eq!(c800.worst.overflow, 0);
+        assert_eq!(get("C800"), get("N6"));
         assert_eq!(c800.worst.catchup_dropped_frames, 0, "tone is high-energy");
         assert_eq!(c800.worst.catchup_emergency_events, 0);
         assert_eq!(c800.worst.decode_errors, 0);

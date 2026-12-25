@@ -3008,7 +3008,7 @@ mod tests {
         assert_eq!(config.mixer.jitter.min_delay_ms, 60);
         assert_eq!(config.mixer.jitter.adaptive_factor, 2.0);
         assert_eq!(config.mixer.jitter.jitter_smoothing, 16.0);
-        // N6 is the approved default; catch-up remains off until --catchup.
+        // N6 is the approved default; 4a catch-up is on by default (--no-catchup opts out).
         assert_eq!(config.mixer.jitter.max_delay_ms, 120);
         assert_eq!(
             config.mixer.jitter.target_mode,
@@ -3021,7 +3021,7 @@ mod tests {
         assert_eq!(config.mixer.jitter.warmup_packets, 4);
         assert_eq!(config.mixer.jitter.warmup_jump_frames, 5);
         assert_eq!(config.mixer.jitter.end_grace_ms, 60);
-        assert!(!config.mixer.jitter.catchup.enabled);
+        assert!(config.mixer.jitter.catchup.enabled);
         assert!(config.mixer.jitter.catchup.emergency_enabled);
     }
 

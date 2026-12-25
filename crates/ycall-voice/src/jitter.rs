@@ -42,7 +42,9 @@ pub const HISTOGRAM_BINS: usize = 50;
 pub const TARGET_BUFFER_FRACTION_NUM: u32 = 3;
 pub const TARGET_BUFFER_FRACTION_DEN: u32 = 4;
 
-/// 4a low-energy catch-up defaults. `enabled = false` keeps N6 identical.
+/// 4a low-energy catch-up defaults. Enabled by default (N6 + 4a); `--no-catchup`
+/// / `catchup=off` restores the target-only N6 behavior.
+pub const DEFAULT_CATCHUP_ENABLED: bool = true;
 pub const DEFAULT_CATCHUP_TRIGGER_EXCESS_MS: u32 = 80;
 pub const DEFAULT_CATCHUP_STOP_EXCESS_MS: u32 = 40;
 pub const DEFAULT_CATCHUP_CONFIRM_TICKS: u32 = 1;
@@ -62,9 +64,9 @@ pub enum TargetMode {
     Histogram,
 }
 
-/// 4a catch-up (state machine + low-energy frame drop, no WSOLA). Disabled by
-/// default; `--catchup` / `catchup=on` enables it. All thresholds are relative
-/// to the current target: `excess = buffered_ms - target_delay_ms`.
+/// 4a catch-up (state machine + low-energy frame drop, no WSOLA). Enabled by
+/// default; `--no-catchup` / `catchup=off` disables it. All thresholds are
+/// relative to the current target: `excess = buffered_ms - target_delay_ms`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CatchupConfig {
     pub enabled: bool,
@@ -91,7 +93,7 @@ pub struct CatchupConfig {
 impl Default for CatchupConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: DEFAULT_CATCHUP_ENABLED,
             trigger_excess_ms: DEFAULT_CATCHUP_TRIGGER_EXCESS_MS,
             stop_excess_ms: DEFAULT_CATCHUP_STOP_EXCESS_MS,
             confirm_ticks: DEFAULT_CATCHUP_CONFIRM_TICKS,
@@ -148,7 +150,7 @@ pub struct JitterConfig {
     /// Cold-start threshold: below this many post-warm-up samples the target
     /// falls back to `base_delay_ms` (N0: 100).
     pub histogram_min_packets: u32,
-    /// 4a catch-up; default disabled (N6 / legacy behavior).
+    /// 4a catch-up; enabled by default (N6 + 4a). `--no-catchup` disables it.
     pub catchup: CatchupConfig,
 }
 
@@ -196,7 +198,10 @@ pub fn legacy_ewma_config() -> JitterConfig {
         histogram_slow_forgetting: 0.9993,
         histogram_fast_forgetting: 0.99,
         histogram_min_packets: 100,
-        catchup: CatchupConfig::default(),
+        catchup: CatchupConfig {
+            enabled: false,
+            ..CatchupConfig::default()
+        },
     }
 }
 
@@ -1801,8 +1806,9 @@ mod tests {
         assert_eq!(config.warmup_jump_frames, 5);
         assert_eq!(config.end_grace_ms, 60);
         assert_eq!(config.catchup, CatchupConfig::default());
-        assert!(!config.catchup.enabled, "catch-up default off");
-        // Catch-up off must leave N6 behavior unchanged: 3 frames baseline.
+        assert!(config.catchup.enabled, "catch-up default on");
+        assert_eq!(config.catchup.overflow_headroom_ms, 300);
+        // Default-on catch-up does not change the target delay baseline.
         let mut default = JitterBuffer::new();
         assert_eq!(default.target_delay_ms(), 60);
         default.jitter_ms = 40.0;
@@ -1814,6 +1820,7 @@ mod tests {
         assert_eq!(legacy.max_delay_ms, 200);
         assert_eq!(legacy.warmup_packets, 0);
         assert_eq!(legacy.end_grace_ms, 0);
+        assert!(!legacy.catchup.enabled, "legacy G0 keeps catch-up off");
         let mut legacy_jitter = new_legacy();
         legacy_jitter.jitter_ms = 40.0;
         assert_eq!(legacy_jitter.target_delay_ms(), 140, "60 + 2 * 40");
@@ -2386,10 +2393,17 @@ mod tests {
     }
 
     #[test]
-    fn catchup_disabled_is_n6_identical_for_low_energy_and_overflow() {
+    fn catchup_disabled_ignores_tuning_fields_and_keeps_hard_cap() {
         let encoded = encode_plain(&vec![0i16; 12 * FRAME_SAMPLES]);
         let base = Instant::now();
-        let mut jitter = JitterBuffer::new(); // N6 default, catch-up off
+        let no_catchup = JitterConfig {
+            catchup: CatchupConfig {
+                enabled: false,
+                ..CatchupConfig::default()
+            },
+            ..JitterConfig::default()
+        };
+        let mut jitter = JitterBuffer::with_config(no_catchup.clone());
         let mut decoder = VoiceDecoder::new().unwrap();
         for seq in 0..8u16 {
             jitter.push(
@@ -2407,7 +2421,7 @@ mod tests {
         assert_eq!(stats.catchup_emergency_events, 0);
         assert_eq!(stats.catchup_emergency_dropped_frames, 0);
         // Explicitly disabled catch-up with non-default tuning fields must also
-        // keep N6 behavior (no headroom, no drop, no counters).
+        // keep target-only behavior (no headroom, no drop, no counters).
         let off = JitterConfig {
             catchup: CatchupConfig {
                 enabled: false,
@@ -2415,7 +2429,7 @@ mod tests {
                 low_energy_dbfs: -10.0,
                 ..CatchupConfig::default()
             },
-            ..JitterConfig::default()
+            ..no_catchup
         };
         let mut jitter = JitterBuffer::with_config(off);
         for seq in 0..8u16 {
@@ -2450,9 +2464,19 @@ mod tests {
             count as u16
         }
         let base = Instant::now();
-        let mut off = JitterBuffer::new();
+        let mut off = JitterBuffer::with_config(JitterConfig {
+            catchup: CatchupConfig {
+                enabled: false,
+                ..CatchupConfig::default()
+            },
+            ..JitterConfig::default()
+        });
         push_n(&mut off, 26, base);
-        assert_eq!(off.stats().overflow_dropped, 1, "N6 hard cap is 25 frames");
+        assert_eq!(
+            off.stats().overflow_dropped,
+            1,
+            "catch-up off keeps the 25-frame hard cap"
+        );
 
         for (headroom, limit) in [(100u32, 30usize), (300u32, 40usize)] {
             let config = JitterConfig {

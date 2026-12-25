@@ -28,6 +28,7 @@ struct Args {
     verbose: bool,
     help: bool,
     catchup: bool,
+    no_catchup: bool,
     catchup_headroom_ms: Option<u32>,
 }
 
@@ -36,13 +37,15 @@ fn print_help() {
         "用法: replay_arrivals --trace FILE.arrivals.csv [--preset G0|G2|G3|G4|G5|N0|N2|N3|N4|N5|N6|C600|C800|all]...\n\
         \x20      [--config \"target=hist,quantile=0.97,warmup=4,end_grace=60\"]...\n\
          \x20      [--slot N] [--tail-ms 2000] [--phases 0,5,10,15] [--verbose]\n\
-         \x20      [--catchup] [--catchup-headroom-ms 300]\n\
+         \x20      [--no-catchup] [--catchup] [--catchup-headroom-ms 300]\n\
          \n\
          把同一份 arrival trace 喂给不同 JitterConfig 的 JitterBuffer（虚拟时钟、无网络）。\n\
         默认只跑 N6；--preset all 跑 G0/G2/G3/G4/G5/N0/N2/N3/N4/N5/N6/C600/C800。\n\
-         N6 = 默认（q=0.95/max=120/slow=0.999）；C600/C800 = N6 + --catchup，\n\
-        软上限分别 600 ms（headroom 100）/ 800 ms（headroom 300）。\n\
-        --catchup 给所有 entry 打开 4a 追赶；--catchup-headroom-ms 覆盖软上限 headroom。\n\
+         N6 = 默认（q=0.95/max=120/slow=0.999，含默认开启的 4a 追赶，800 ms 软上限）；\n\
+         C600 = N6 但软上限 600 ms（headroom 100）；C800 = N6（headroom 300，兼容别名）。\n\
+         N0–N5 与 G0–G5 保持 target-only（catch-up 关）。默认已开启 catch-up；\n\
+         --no-catchup 给所有 entry 关闭；--catchup 保留兼容显式开启；\n\
+         --catchup-headroom-ms 覆盖软上限 headroom。\n\
          G1 是播放环水位组，不改 JitterConfig，不能用本工具判定（见计划）。"
     );
 }
@@ -58,6 +61,7 @@ fn parse_args() -> Result<Args, String> {
         verbose: false,
         help: false,
         catchup: false,
+        no_catchup: false,
         catchup_headroom_ms: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -111,6 +115,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--verbose" => args.verbose = true,
             "--catchup" => args.catchup = true,
+            "--no-catchup" => args.no_catchup = true,
             "--catchup-headroom-ms" => {
                 let value = next(&mut index, "--catchup-headroom-ms")?;
                 args.catchup_headroom_ms = Some(
@@ -173,9 +178,13 @@ fn run() -> Result<(), String> {
     for (index, spec) in args.configs.iter().enumerate() {
         entries.push((format!("C{}", index + 1), parse_config_spec(spec)?));
     }
-    if args.catchup || args.catchup_headroom_ms.is_some() {
+    if args.catchup || args.no_catchup || args.catchup_headroom_ms.is_some() {
         for (_, config) in &mut entries {
-            config.catchup.enabled = true;
+            if args.no_catchup {
+                config.catchup.enabled = false;
+            } else if args.catchup || args.catchup_headroom_ms.is_some() {
+                config.catchup.enabled = true;
+            }
             if let Some(headroom) = args.catchup_headroom_ms {
                 config.catchup.overflow_headroom_ms = headroom;
             }
