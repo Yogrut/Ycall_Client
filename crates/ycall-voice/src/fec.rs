@@ -84,11 +84,9 @@ impl FecBudget {
     }
 
     /// Record one encoded payload. `now` is explicit for deterministic tests.
-    /// Returns true once the cap has been exceeded.
+    /// Returns true once the cap has been exceeded. `last_bps()` keeps updating
+    /// on later windows so the same meter can feed the 1 s payload-kbps log.
     pub fn observe_at(&mut self, payload_bytes: usize, now: Instant) -> bool {
-        if self.exceeded {
-            return true;
-        }
         let start = *self.window_start.get_or_insert(now);
         self.window_bytes = self.window_bytes.saturating_add(payload_bytes as u64);
         let elapsed = now.saturating_duration_since(start);

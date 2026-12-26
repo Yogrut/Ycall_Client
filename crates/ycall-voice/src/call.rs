@@ -908,6 +908,9 @@ pub struct CallStats {
     pub muted_skipped_frames: u64,
     pub capture_frames: u64,
     pub encode_errors: u64,
+    /// Latest completed 1 s window of encoded Opus payload bytes / second
+    /// (includes FEC/LBRR; excludes UDP/Noise headers). 0 until the first window.
+    pub encoded_payload_bps: u64,
     pub recv_frames: u64,
     pub recv_queue_dropped: u64,
     pub recv_errors: u64,
@@ -994,6 +997,7 @@ struct CallShared {
     muted_skipped_frames: AtomicU64,
     capture_frames: AtomicU64,
     encode_errors: AtomicU64,
+    encoded_payload_bps: AtomicU64,
     recv_frames: AtomicU64,
     recv_queue_dropped: AtomicU64,
     recv_errors: AtomicU64,
@@ -1047,6 +1051,7 @@ impl CallShared {
             muted_skipped_frames: AtomicU64::new(0),
             capture_frames: AtomicU64::new(0),
             encode_errors: AtomicU64::new(0),
+            encoded_payload_bps: AtomicU64::new(0),
             recv_frames: AtomicU64::new(0),
             recv_queue_dropped: AtomicU64::new(0),
             recv_errors: AtomicU64::new(0),
@@ -1337,6 +1342,7 @@ impl VoiceCall {
             muted_skipped_frames: shared.muted_skipped_frames.load(Ordering::Relaxed),
             capture_frames: shared.capture_frames.load(Ordering::Relaxed),
             encode_errors: shared.encode_errors.load(Ordering::Relaxed),
+            encoded_payload_bps: shared.encoded_payload_bps.load(Ordering::Relaxed),
             recv_frames: shared.recv_frames.load(Ordering::Relaxed),
             recv_queue_dropped: shared.recv_queue_dropped.load(Ordering::Relaxed),
             recv_errors: shared.recv_errors.load(Ordering::Relaxed),
@@ -1724,10 +1730,12 @@ fn spawn_send_task(
                     }
                     match encoder.encode(&outgoing.pcm) {
                         Ok(packet) => {
-                            if fec.enabled
-                                && !fec_fallback
-                                && fec_budget.observe_at(packet.len(), std::time::Instant::now())
-                            {
+                            let budget_exceeded =
+                                fec_budget.observe_at(packet.len(), std::time::Instant::now());
+                            shared
+                                .encoded_payload_bps
+                                .store(u64::from(fec_budget.last_bps()), Ordering::Relaxed);
+                            if fec.enabled && !fec_fallback && budget_exceeded {
                                 fec_fallback = true;
                                 let off = FecConfig {
                                     enabled: false,

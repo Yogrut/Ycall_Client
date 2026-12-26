@@ -593,6 +593,24 @@ async fn voice_call_audio_mute_deafen_and_stop_over_real_server() {
     let a_stats = call.stats();
     assert!(a_stats.sent_frames >= 20, "A should have sent frames");
     assert_eq!(a_stats.capture_dropped_frames, 0);
+    // P2/P6: the 1 s Opus payload-kbps metric must populate and stay under
+    // the FEC average cap; --no-fec uses the same meter.
+    let payload_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let payload_bps = call.stats().encoded_payload_bps;
+        if payload_bps > 0 {
+            assert!(
+                payload_bps <= 40_000,
+                "1s Opus payload rate exceeded 40 kbps cap: {payload_bps} bps"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < payload_deadline,
+            "1s Opus payload kbps metric never populated"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // ---- B sends a synthetic stream to A; A receives/mixes/plays. --------
     let mut encoder_b = VoiceEncoder::new().unwrap();
@@ -1135,7 +1153,11 @@ async fn wait_for_fresh_rtt(call: &VoiceCall, timeout: Duration) {
 #[ignore = "needs YCALL_SERVER_BIN pointing at a built server; uses FakeAudio; C1 reconnect"]
 async fn server_restart_reconnects_call_over_real_server() {
     let mut server = start_server();
-    let policy = fast_reconnect_policy();
+    let mut policy = fast_reconnect_policy();
+    // This is a UDP-only outage; keep the control keepalive timeout well above
+    // the 1.5 s media timeout so parallel test CPU load cannot turn it into a
+    // control reconnect.
+    policy.control_timeout_ms = 3_000;
     let (connection, call, _fake) = start_single_reconnect_call(server.tcp_port, policy).await;
     let before = wait_status(&connection, "initial status", |s| {
         s.phase == "connected" && s.snapshot.is_some()

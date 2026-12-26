@@ -1010,6 +1010,7 @@ fn print_stats(
         .fec_attempted
         .saturating_sub(previous.mixer_totals.fec_attempted);
     let fec_failed = current.mixer_totals.fec_failed;
+    let payload_kbps = current.encoded_payload_bps as f64 / 1000.0;
     let target = match current.jitter_target_delay_ms {
         Some(ms) => format!("{ms} ms"),
         None => "—".to_owned(),
@@ -1102,7 +1103,7 @@ fn print_stats(
         None => "RTT —（无样本）".to_owned(),
     };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC 恢复 {}/s（累计 {}，尝试 {}/s，失败 {}）/ silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{} | {} | 追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（{} 帧）{}{}",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC 恢复 {}/s（累计 {}，尝试 {}/s，失败 {}）| Opus payload 1s {:.1} kbps | silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{} | {} | 追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（{} 帧）{}{}",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -1120,6 +1121,7 @@ fn print_stats(
         current.mixer_totals.fec_recovered,
         fec_attempted_delta,
         fec_failed,
+        payload_kbps,
         current.mixer_totals.silence_ticks,
         target,
         current.jitter_buffered_packets,

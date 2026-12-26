@@ -1377,6 +1377,105 @@ mod tests {
     }
 
     #[test]
+    fn default_n6_catchup_single_and_double_loss_use_fec() {
+        for (lost, expect_plc) in [(vec![8usize], 0u64), (vec![8, 9], 1)] {
+            let encoded = encode_fec(&speech_signal(14), 20);
+            let base = Instant::now();
+            let mut jitter = JitterBuffer::new(); // N6 default + catch-up default on
+            let mut decoder = VoiceDecoder::new().unwrap();
+            let events: Vec<_> = encoded
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !lost.contains(i))
+                .map(|(i, bytes)| (i as u64 * 20, packet(i as u16, 0, i as u32 * 960, bytes)))
+                .collect();
+            let outputs = drive(&mut jitter, &mut decoder, base, events, 320);
+            let stats = jitter.stats();
+            assert_eq!(stats.fec_recovered, 1, "lost={lost:?}");
+            assert_eq!(stats.fec_attempted, 1, "lost={lost:?}");
+            assert_eq!(stats.fec_failed, 0, "lost={lost:?}");
+            assert_eq!(stats.plc_frames, expect_plc, "lost={lost:?}");
+            assert_eq!(stats.late, 0, "lost={lost:?}");
+            assert_eq!(stats.overflow_dropped, 0, "lost={lost:?}");
+            assert_eq!(stats.catchup_activations, 0, "lost={lost:?}");
+            assert_eq!(stats.catchup_dropped_frames, 0, "lost={lost:?}");
+            assert_eq!(non_silent_pattern(&outputs).len(), 14, "lost={lost:?}");
+        }
+    }
+
+    #[test]
+    fn default_n6_catchup_four_or_more_frame_gap_is_a_new_segment_without_fec() {
+        // Locked P0 decision: >=4 consecutive lost frames are treated as the
+        // start of a new speech segment by N6's seq-jump/end-grace path. No
+        // PLC/FEC happens, and the missing frames are skipped. The sender-side
+        // "speech start" marker + burst redundancy are future work; do not
+        // change warmup_jump_frames here.
+        for gap in 4..=6usize {
+            let encoded = encode_fec(&speech_signal(24), 20);
+            let base = Instant::now();
+            let mut jitter = JitterBuffer::new();
+            let mut decoder = VoiceDecoder::new().unwrap();
+            let events: Vec<_> = encoded
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !(8..8 + gap).contains(i))
+                .map(|(i, bytes)| (i as u64 * 20, packet(i as u16, 0, i as u32 * 960, bytes)))
+                .collect();
+            let outputs = drive(&mut jitter, &mut decoder, base, events, 24 * 20 + 320);
+            let stats = jitter.stats();
+            assert_eq!(stats.fec_recovered, 0, "gap={gap}");
+            assert_eq!(stats.plc_frames, 0, "gap={gap}");
+            assert_eq!(stats.warmup_skipped, 4, "gap={gap}");
+            assert_eq!(stats.resyncs, 0, "gap={gap}");
+            assert_eq!(stats.new_segments, 0, "gap={gap}");
+            assert_eq!(
+                non_silent_pattern(&outputs).len(),
+                24 - gap,
+                "gap={gap}: missing burst is skipped, not concealed"
+            );
+        }
+    }
+
+    #[test]
+    fn epoch_switch_never_uses_the_previous_epoch_packet_for_fec() {
+        let encoded = encode_fec(&speech_signal(16), 20);
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::new();
+        let mut decoder = VoiceDecoder::new().unwrap();
+        let mut events = Vec::new();
+        for (i, bytes) in encoded.iter().enumerate() {
+            if i == 7 {
+                continue; // last frame of epoch 0 is lost
+            }
+            let epoch = if i < 8 { 0 } else { 1 };
+            events.push((
+                i as u64 * 20,
+                packet(i as u16, epoch, i as u32 * 960, bytes),
+            ));
+        }
+        let outputs = drive(&mut jitter, &mut decoder, base, events, 16 * 20 + 420);
+        let stats = jitter.stats();
+        assert_eq!(stats.epoch_switches, 1);
+        assert_eq!(
+            stats.fec_recovered, 0,
+            "packet 8 from epoch 1 must not recover epoch-0 frame 7"
+        );
+        assert_eq!(stats.fec_attempted, 0);
+        assert_eq!(stats.fec_failed, 0);
+        assert_eq!(stats.plc_frames, 0);
+        assert_eq!(stats.late, 0);
+        assert_eq!(stats.resyncs, 0);
+        // The new epoch starts a fresh segment; old buffered epoch-0 frames
+        // (if any were not yet due) are cleared rather than concealed/FEC'd.
+        let pattern = non_silent_pattern(&outputs);
+        assert!(
+            !pattern.contains('C'),
+            "no concealment across epoch switch: {pattern}"
+        );
+        assert_eq!(pattern.chars().count() as u64, stats.played);
+    }
+
+    #[test]
     fn sequence_wraps_from_65535_to_zero() {
         let encoded = encode_plain(&sweep_signal(4));
         let expected = reference_decode(&encoded);
@@ -2408,6 +2507,31 @@ mod tests {
         assert_eq!(stats.plc_frames, 0);
         assert_eq!(stats.overflow_dropped, 0);
         assert_eq!(stats.catchup_emergency_events, 0);
+    }
+
+    #[test]
+    fn default_catchup_low_energy_drop_still_works_with_fec_enabled_packets() {
+        // FEC-on silent packets exercise the default N6+catch-up path: catch-up
+        // still drops low-energy frames in the same tick with no PLC/FEC counts.
+        let encoded = encode_fec(&vec![0i16; 12 * FRAME_SAMPLES], 20);
+        let base = Instant::now();
+        let mut jitter = JitterBuffer::new(); // catch-up default on
+        let mut decoder = VoiceDecoder::new().unwrap();
+        for (seq, bytes) in encoded.iter().take(8).enumerate() {
+            jitter.push(packet(seq as u16, 0, seq as u32 * 960, bytes), base);
+        }
+        for ms in (0..=140).step_by(20) {
+            let _ = jitter.tick(base + Duration::from_millis(ms), &mut decoder);
+        }
+        let stats = jitter.stats();
+        assert_eq!(stats.catchup_activations, 1);
+        assert_eq!(stats.catchup_dropped_frames, 2);
+        assert_eq!(stats.played, 6);
+        assert_eq!(stats.fec_recovered, 0);
+        assert_eq!(stats.fec_attempted, 0);
+        assert_eq!(stats.plc_frames, 0);
+        assert_eq!(stats.late, 0);
+        assert_eq!(stats.overflow_dropped, 0);
     }
 
     #[test]
