@@ -61,7 +61,7 @@ cargo test -p ycall-voice --test codec_loopback -- --ignored --nocapture
 
 ## Opus 编解码与文件回环
 
-- `ycall_voice::VoiceEncoder`：48 kHz 单声道、20 ms（960 采样）帧、VoIP 应用类型，默认码率 28 kbps，默认关闭 FEC 和 DTX；提供码率、复杂度、FEC、预期丢包百分比、DTX、VBR 的设置方法。
+- `ycall_voice::VoiceEncoder`：48 kHz 单声道、20 ms（960 采样）帧、VoIP 应用类型，`new()` 默认 28 kbps、FEC off、DTX off；`VoiceCall` 的 7a 默认经 `apply_fec` 开固定 FEC hint20（`--no-fec` 关闭），DTX 始终 off。
 - `ycall_voice::VoiceDecoder`：每个说话者一个实例；`decode(Some(packet))` 正常解码，`decode(None)` 做丢包补偿；`decode_fec(next_packet)` 用下一个包做带内 FEC 恢复。三者都返回 960 采样。
 - `ycall_voice::JitterBuffer`：按说话人的抖动缓冲。seq 按 u16 回绕比较；epoch 切换或到达间隔 >500 ms / ts 跳变 >1 s 时视为新的说话段并重新同步（该样本不计入抖动估计）；目标延迟 `clamp(base + 2·EWMA抖动, min, max)`，默认 60 ms、最大 200 ms；缺帧时下一包带 LBRR 就用 `decode_fec`，否则 `decode(None)` PLC；连续丢包超过 5 帧输出 `Silence` 并等待重同步；缓冲上限 500 ms；播放锚点取最近 100 个包 `arrival − seq×20 ms` 的最小值（跟随时钟漂移）。
 - `ycall_voice::Mixer`：按 slot 管理多个说话人（每人独立 VoiceDecoder + JitterBuffer），每 20 ms 输出 i32 累加、限幅到 i16 的混音 PCM；未知 slot 先缓存最多 8 帧，`set_slots`（来自 Snapshot.members）后灌入；说话人 5 秒无包回收；epoch 变化时重建该 slot 的解码器。
@@ -279,7 +279,7 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 - **虚拟时钟、确定性**：每个 `(config, ticker 相位)` 新建 `JitterBuffer::with_config` + `VoiceDecoder`；tick 步进 20 ms（`arrival_us` 微秒），在 tick 前把 `arrival_us ≤ t` 的行按顺序 `push`（arrival 用真实到达时刻）；`target_delay_ms` 在 `[first_arrival, last_arrival]` 的 tick 上采样；**全部行已推送且缓冲为空即停**（`tail_ms` 只是上限，不制造 trace 结束后的伪 PLC/resync）；输出 `target p50/p95/max`（合并相位样本）与 `late / PLC / FEC / resync / played / overflow / decode_errors / new_segments` 等（`JitterStats`）。
 - **相位扫描**：默认 `--phases 0,5,10,15` ms（真实 ticker 与到达相位未知）；`--verbose` 打每相位；表格计数取各相位逐字段最大值（**worst**，保守护栏）。
 - 预设：`G0` 默认；`G2` base/min 40；`G3` factor 1.5；`G4` base 40 + factor 1.5；`G5` base 40 + factor 1.0（`G1` 是 ring 水位组，不改 JitterConfig，不能用重放判定）。`--config` 支持 `base/min/max/factor/smoothing`。
-- **FEC** 只在编码器开 LBRR 时非 0（当前默认关闭 → 0）；重放不包含网络/播放环/声卡，只评 JitterBuffer 行为。
+- **FEC** 只在编码器开 LBRR 时非 0（7a 起 call 默认 FEC hint20；replay 工具不设置编码器）；重放不包含网络/播放环/声卡，只评 JitterBuffer 行为。
 
 ### 2a 测试
 
@@ -338,7 +338,7 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 
 ## 7a P0 离线基线 / P1 固定 FEC（2026-12-26）
 
-当前分支 `feat/voice-fec`（从 6a `e6d38d7` 起）。本阶段只做 P0 离线测试台与 P1 可选固定 FEC；**FEC 默认仍关闭**（`--fec` 打开，`--no-fec` 明确关闭），P2 强化/P6 默认切换/反馈自适应等待评审。没有提交 WAV、trace 或真实录音；测试信号在内存生成。
+当前分支 `feat/voice-fec`（从 6a `e6d38d7` 起）。P0/P1 以默认关闭合入；评审后已完成 P2 收尾与 P6：**固定 FEC hint20 现为默认开启**，`--no-fec` 明确关闭；P3/P4/P5 反馈/自适应/码率自适应已取消；100 ms 突发的当前行为与后续计划见“已知限制”。没有提交 WAV、trace 或真实录音；测试信号在内存生成。
 
 - 测试台：`crates/ycall-voice/tests/fec_offline.rs`；运行 `cargo test -p ycall-voice --test fec_offline --offline -- --nocapture --test-threads=1`。
 - 条件：48 kHz mono/20 ms，合成多谐波“语音类”信号 400 帧（8 s），逐帧编码（**不应用 VAD gate**，所以平均码率是连续发送的上界口径）；N6 默认 JitterConfig + catch-up 默认开，target=60 ms；无额外网络抖动；`VoiceEncoder` 保持 `Signal::Auto`、DTX 关闭。
@@ -348,11 +348,14 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 
 | 配置 | target min/median/max | late | overflow | fec_recovered | PLC | segSNR vs 源 | payload kbps | LBRR% | max_pkt | codec delay |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| FEC off 28k | 60/60/60 | 0 | 0 | 0 | 0 | 8.49 dB | 14.97 | 0% | 83 | 300 |
-| FEC off 32k | 60/60/60 | 0 | 0 | 0 | 0 | 8.50 dB | 23.87 | 0% | 100 | 300 |
-| FEC on 32k hint10 | 60/60/60 | 0 | 0 | 0 | 0 | 8.50 dB | 23.58 | 75% | 106 | 300 |
+| FEC off 28k | 60/60/60 | 0 | 0 | 0 | 0 | 8.489 dB | 14.97 | 0% | 83 | 300 |
+| FEC off 32k | 60/60/60 | 0 | 0 | 0 | 0 | 8.498 dB | 23.87 | 0% | 100 | 300 |
+| FEC on 32k hint10 | 60/60/60 | 0 | 0 | 0 | 0 | 8.503 dB | 23.58 | 75% | 106 | 300 |
+| FEC on 32k hint20 | 60/60/60 | 0 | 0 | 0 | 0 | 8.495 dB | 24.24 | 75% | 108 | 300 |
+| FEC on 32k hint30 | 60/60/60 | 0 | 0 | 0 | 0 | 8.501 dB | 24.46 | 75% | 107 | 300 |
 
-- 三次运行 target 序列逐 tick 完全相同；`late=0`、`overflow=0`、`fec_recovered=0`、`plc=0`；FEC on(32k) - FEC off(32k) segSNR = **+0.00 dB**（要求 ≤0.3 dB）；无丢包时 FEC 恢复必须为 0。
+- 所有配置 target 序列逐 tick 完全相同；`late=0`、`overflow=0`、`fec_recovered=0`、`plc=0`；无丢包时 FEC 恢复必须为 0。
+- 无丢包 segSNR 相对 FEC off 32k：hint10 **+0.005 dB**、hint20 **-0.003 dB**、hint30 **+0.003 dB**（均远小于 0.3 dB 门槛）；payload 分别 23.58 / 24.24 / 24.46 kbps，LBRR 均 75%，max pkt 106 / 108 / 107。**hint20 无丢包无可测质量下降**，评审据此选为默认。
 - 说明：该合成信号的平均 payload 明显低于 32 kbps 目标（低复杂度/包络间隙下 libopus VBR 自行节省）；真实语音会更接近目标值，因此上限按 32k 目标 + 40k 1 s 平均保护执行。
 
 ### P0 随机丢包 × packet_loss_perc 扫描（32 kbps，`max-run≤3`）
@@ -380,7 +383,7 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 
 - 各 loss 的 FEC 恢复/PLC 帧数在 hint 5–30 间相同：LBRR 命中包比例都是 75%，hint 主要改变 LBRR 强度和包字节；恢复率约 64–72%，其余是连续丢/下一包尚未到/无 LBRR 的 PLC。
 - **匹配提示 vs 固定 10 的差距**（相对 `hint10`）：5% 丢包时 `hint5` 反而 **-1.18 dB**、少 0.21 kbps；10% 时相等；15% 丢包时 `hint15` **+0.57 dB**、多 0.29 kbps。即“恰好等于实测丢包率”的自适应在低丢包时不一定更好。
-- 更高 hint（20/30）在全部丢包档均提高恢复质量：相对固定 10，5% 为 +2.34/+2.64 dB，10% 为 +1.55/+2.16 dB，15% 为 +1.57/+2.17 dB；代价仅 +0.66/+0.88 kbps、多 LBRR 强度；是否值得以及是否做反馈自适应由评审决定。
+- 更高 hint（20/30）在全部丢包档均提高恢复质量：相对固定 10，5% 为 +2.34/+2.64 dB，10% 为 +1.55/+2.16 dB，15% 为 +1.57/+2.17 dB；代价仅 +0.66/+0.88 kbps、多 LBRR 强度。**评审决定：取消 P3/P4/P5（反馈/自适应/码率自适应），固定 hint 改为 20**；无丢包补测见上表（hint20 -0.003 dB，可接受）。
 - FEC off 32k 的 PLC 仅 4.8–6.6 dB；FEC on 的 FEC 恢复帧 20–27 dB、PLC 帧 3–7 dB；整体活动帧 segSNR 相对 FEC off 提升约 5.8–6.7 dB（本合成信号/本丢包掩码口径）。
 
 ### P0 100 ms 成段丢包（重要发现）
@@ -390,18 +393,48 @@ cargo run --release -p ycall-voice --example replay_arrivals -- `
 - 5 帧连续丢失（100 ms，start=20/100/200/300，hint=10/20/30）：`played=395/400`、`fec_recovered=0`、`plc_frames=0`、`warmup_skipped=4`、`resync=0`、`new_segments=0`，即 5 帧被跳过（播放时长少 100 ms），没有隐藏/恢复。
 - burst 长度曲线（FEC on32 hint20）：1 帧→FEC 1、PLC 0；2 帧→FEC 1、PLC 1；3 帧→FEC 1、PLC 2；**4/5/6/7/8 帧→FEC 0、PLC 0、warmup_skipped=4、播放帧数少对应帧数**。
 - 诊断（**非默认配置**，仅评估 FEC 潜力）：把 `warmup_jump_frames` 设为 8 后，5 帧 burst 变为 `FEC=1、PLC=4`；但这也会把自然 VAD 的 80–140 ms 停顿从“新语音段”改成 PLC，不能未经评审直接改。
-- 因此：**P1 固定 FEC 只能改善 1–3 帧连续/随机丢包；对当前 N6 的 100 ms 突发没有实际收益**。P2 是否调整 burst/新语音段判定，或改用冗余包等后续手段，需要评审决定；本提交不改变 N6/catch-up 行为。
+- 因此：**固定 FEC 只能改善 1–3 帧连续/随机丢包；对当前 N6 的 100 ms 突发没有实际收益**。
+- **评审决定（2026-12-26）**：接受当前 N6 行为，**不修改 `warmup_jump_frames`，不做 burst 判定实验**；100 ms 级改善留到以后与“发送端说话开始标记”和成段丢包冗余方案一起考虑。本分支不改变 N6/catch-up 行为。
 
 ### 无丢包音质边界观察（非验收主信号）
 
 210 Hz 纯音+包络（160 帧）是**调性压力信号，非语音验收信号**：FEC off 32k segSNR 22.12 dB；FEC on 32k hint10 为 18.89 dB（约 -3.23 dB），codec delay 297→289 samples（0.17 ms），payload 32.40→32.66 kbps。FEC 强制 SILK/LBRR 后纯音质量会变；语音类多谐波信号无丢包差 +0.00 dB（见上表）。若后续要覆盖音乐/纯音内容，需要另行决定 FEC 启用策略（例如仅语音/仅 VAD 活动）。不把它作为本轮语音验收门槛，但如实记录。
 
-### P1：固定 FEC（可选，默认关）
+### P1：固定 FEC（P1 默认关；P6 已切默认开）
 
-- `FecConfig`（`src/fec.rs`）：默认 `enabled=false`、`fixed_loss_perc=10`、`bitrate_bps=32_000`、`max_avg_bitrate_bps=40_000`；`DEFAULT_FEC_ENABLED` 留到 P6 才切 true。
-- `VoiceEncoder::apply_fec`：FEC on 时设 `bitrate=32k`、`inband_fec=true`、`packet_loss_perc=10`、`dtx=false`；`--no-fec`/默认设回 28k、`inband_fec=false`、loss=0、DTX 仍关。`VoiceEncoder::new()` 路径保持不变。
-- CLI：`--fec`、`--no-fec`（默认关）、`--fec-loss-percent N`（0..=30）仅用于固定 hint 实验；启动行打印 FEC 配置。
+- `FecConfig`（`src/fec.rs`）：P1 默认 `enabled=false`、`fixed_loss_perc=10`；**P6 后默认 `enabled=true`、`fixed_loss_perc=20`**、`bitrate_bps=32_000`、`max_avg_bitrate_bps=40_000`；`--no-fec` 恢复 `enabled=false`/28k。
+- `VoiceEncoder::apply_fec`：FEC on 时设 `bitrate=32k`、`inband_fec=true`、`packet_loss_perc=20`（默认）、`dtx=false`；`--no-fec` 设回 28k、`inband_fec=false`、loss=0、DTX 仍关。`VoiceEncoder::new()` 路径保持不变。
+- CLI：`--fec`、`--no-fec`（P6 后默认开，`--no-fec` 关闭）、`--fec-loss-percent N`（0..=30，默认 20）；启动行打印 FEC 配置。
 - 40 kbps 上限：`FecBudget` 以 1 s 窗口实测 Opus payload 字节/秒；超限时本次通话立即回退 FEC off / 28 kbps 并打印 `fec_budget_fallback`（UTC，不含地址）。预算单元测试覆盖未超限/超限/不足 1 s 窗口。
 - 接收端：`next` 包需同 epoch 且序号连续（`next_rel+1`）；LBRR 存在才尝试 `decode_fec`；新增 `fec_attempted` / `fec_failed` 与累计 `fec_recovered` 一起进入 `JitterStats`/`MixerTotals`；失败回退 PLC。
-- 每秒日志：`FEC 恢复 N/s（累计 M，尝试 K/s，失败 F）`；结束摘要含 FEC 恢复/尝试/失败。默认 FEC off 时全部为 0。
-- 未做：P2 进一步加固/测试、P6 默认开启、FEEDBACK 反馈转发、自适应 hint、码率自适应；cloud 启动器不传 FEC 参数（P6 再补 `--no-fec` 入口/默认切换）。
+- 每秒日志：`FEC 恢复 N/s（累计 M，尝试 K/s，失败 F）`；结束摘要含 FEC 恢复/尝试/失败；`--no-fec` 时 FEC 计数为 0。
+- P2/P6 收尾与日志/启动器补测见下一节。
+
+
+### P2/P6 收尾与已知限制（2026-12-26）
+
+**P0 无丢包 hint 补测与默认 hint20：**
+
+- 无丢包下 FEC on 32k hint10/20/30 相对 FEC off 32k 的 segSNR 差分别为 **+0.005 / -0.003 / +0.003 dB**（均 ≤0.3 dB）；payload 23.58 / 24.24 / 24.46 kbps；LBRR 均 75%；max pkt 106 / 108 / 107；target 60/60/60、late/overflow/plc/fec_recovered 均 0。
+- **hint20 无丢包无可测质量下降**，评审确认默认固定 hint 为 **20**（不再做反馈自适应）。`--fec-loss-percent N` 仍可手工实验。
+
+**P2 收尾：**
+
+- 新增单测：`default_n6_catchup_single_and_double_loss_use_fec`（默认 N6 + catch-up 下 1/2 帧丢失的 FEC 恢复、attempted/failed、PLC、late/overflow、catch-up 计数）、`default_catchup_low_energy_drop_still_works_with_fec_enabled_packets`（catch-up 默认开 + FEC 开启包仍正常低能量丢帧）、`default_n6_catchup_four_or_more_frame_gap_is_a_new_segment_without_fec`（4/5/6 帧连丢锁定为跳过、不 PLC/FEC）、`epoch_switch_never_uses_the_previous_epoch_packet_for_fec`（跨 epoch 绝不复用旧 LBRR/旧包）。
+- `next` 包同 epoch + 序号连续校验（`next_rel+1`）；`fec_attempted` / `fec_failed` 计数；失败回退 PLC。
+- **1 s Opus payload kbps**：发送任务用同一个 1 s 窗口记录实际 Opus payload 字节/秒（含 FEC/LBRR、不含 UDP/Noise 头），写入 `CallStats.encoded_payload_bps`；每秒行新增 `Opus payload 1s X kbps`。P0 合成信号下 FEC on hint20 约 24.24 kbps（<40k），真实人声会更接近 32k 目标；超 40k 仍立即回退 FEC off/28k 并打印 `fec_budget_fallback`。既有 ignored 通话测试增加 payload 1 s 指标 >0 且 ≤40k 断言。
+- 测试：Client 全量非 ignored **167 passed**；15 项 ignored 真服务端测试全过（`--test-threads=4`）；Clippy `-D warnings`、fmt 通过；`--fec`/`--no-fec` 启动冒烟通过。
+
+**P6 默认开启：**
+
+- `FecConfig::default()` 现为 `enabled=true`、`fixed_loss_perc=20`、`bitrate=32_000`、1 s 平均上限 `40_000`；`--no-fec` 恢复 FEC off/28k（`DEFAULT_FEC_ENABLED` 为 true，`DEFAULT_FEC_FIXED_LOSS_PERC=20`）。
+- `cloud-call.ps1` 新增 `-NoFec`（传 `--no-fec`）；默认不传 FEC 参数即 FEC on hint20；`cloud-call.cmd` 仍是唯一双击入口，`%*` 透传 `-NoFec`；两端脚本一致。
+- `call-5e.exe` 已用 Release 重建并同步两端（SHA-256 `AC6CAA8923940E690DA34CFC52B9BC626A733DD6056F268E7DD37309FEF5D801`，4,807,680 B）；启动冒烟：默认 `FEC 开 … packet_loss_perc=20% … 32 kbps … 1s 平均上限 40 kbps`；`--no-fec` 为 `FEC 关 … 28 kbps，无 LBRR`。
+
+**已知限制（评审确认）：**
+
+1. **100 ms / ≥4 帧连续丢包**：当前默认 N6 + catch-up 会把 ≥4 帧连续缺失（≥80 ms）视为新语音段（seq-jump/warmup 重启），**不进入 PLC/FEC**；100 ms 突发实测 `played=395/400`、`warmup_skipped=4`、`FEC=0`、`PLC=0`、跳过 5 帧。**原因**：N6 的 `warmup_jump_frames=5` 新语音段判定（seq 跳变 ≥5 帧会重新 anchor），而发送端 VAD 本来就会让静音段 seq 跳号，当前协议没有“说话开始”标记来区分 VAD 停顿与真实成段丢包；≥4 帧连丢（seq delta≥5）因此被归为新段而非缺帧隐藏，`end_grace` 后也走重启路径。**本分支不改 `warmup_jump_frames`、不做 burst 判定实验**；100 ms 级改善留待以后与“发送端说话开始标记”和成段丢包冗余方案一起设计。固定 FEC 目前只改善随机/1–3 帧连丢。
+2. **反馈自适应取消**：P3/P4/P5 不做；不使用保留 FEEDBACK 类型 5，不改服务端/控制协议；固定 hint20。
+3. **纯音/非语音边界**：FEC 可能强制 SILK/LBRR；210 Hz 纯音+包络无丢包 segSNR 从 FEC off32 的 22.12 dB 降到 FEC on32 的 18.89 dB（约 -3.23 dB，codec delay 297→289 samples）；语音类多谐波信号为 -0.003 dB。若以后需覆盖音乐/纯音，需另定启用策略。
+4. **P0 口径**：合成语音类信号、未应用 VAD gate、仅 3 seed、随机 mask 限制最大连续 3 帧；payload 平均低于目标是人造信号/低复杂度所致，真机应由每秒 `Opus payload 1s` 确认；`all_active_segSNR` 为对同配置无丢包参考的 cap-40 dB 帧级值，不是 MOS。
+5. 不提交 WAV/trace/真实录音；默认值切换后的 P6 仅客户端（Server/控制协议/数据格式/UID 未变）。

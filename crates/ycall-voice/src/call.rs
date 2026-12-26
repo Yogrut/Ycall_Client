@@ -3064,9 +3064,9 @@ mod tests {
         assert_eq!(config.mixer.jitter.end_grace_ms, 60);
         assert!(config.mixer.jitter.catchup.enabled);
         assert!(config.mixer.jitter.catchup.emergency_enabled);
-        // 7a P1: fixed FEC is opt-in; P6 will switch the default later.
-        assert!(!config.fec.enabled);
-        assert_eq!(config.fec.fixed_loss_perc, 10);
+        // 7a P6: fixed FEC hint20 is the default; --no-fec restores the old path.
+        assert!(config.fec.enabled);
+        assert_eq!(config.fec.fixed_loss_perc, 20);
         assert_eq!(config.fec.bitrate_bps, 32_000);
         assert_eq!(config.fec.max_avg_bitrate_bps, 40_000);
     }

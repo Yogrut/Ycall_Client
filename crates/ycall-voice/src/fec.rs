@@ -1,13 +1,16 @@
 //! 7a FEC configuration and the fixed bitrate-budget guard.
 //!
-//! P1 only enables Opus in-band FEC on the sender with a fixed
-//! `packet_loss_perc` hint. Feedback/adaptive loss (P4) and default-on (P6) are
-//! deliberately separate steps; `DEFAULT_FEC_ENABLED` stays false here.
+//! P1 added opt-in Opus in-band FEC with a fixed `packet_loss_perc` hint.
+//! P6 makes the reviewed fixed-hint-20 configuration the default; `--no-fec`
+//! / [`FecConfig`] with `enabled=false` restores the original 28 kbps path.
+//! Feedback/adaptive loss (P3/P4/P5) was cancelled; no wire feedback is sent.
 
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_FEC_ENABLED: bool = false;
-pub const DEFAULT_FEC_FIXED_LOSS_PERC: u8 = 10;
+pub const DEFAULT_FEC_ENABLED: bool = true;
+/// P0 hint scan: hint20 beat hint10 across 5/10/15% loss; no-loss segSNR was
+/// -0.003 dB vs FEC off32k (within the 0.3 dB gate) at +0.66 kbps.
+pub const DEFAULT_FEC_FIXED_LOSS_PERC: u8 = 20;
 /// Opus target when FEC is enabled. FEC/LBRR shares the same bitrate budget;
 /// 32 kbps leaves room without assuming 28 kbps is free.
 pub const DEFAULT_FEC_BITRATE_BPS: i32 = 32_000;
@@ -18,7 +21,7 @@ pub const MAX_FEC_LOSS_PERC: u8 = 30;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FecConfig {
     pub enabled: bool,
-    /// Fixed `OPUS_SET_PACKET_LOSS_PERC` hint (1..=30 while enabled).
+    /// Fixed `OPUS_SET_PACKET_LOSS_PERC` hint (1..=30 while enabled; default 20).
     pub fixed_loss_perc: u8,
     /// Target Opus bitrate when FEC is enabled (32 kbps default).
     pub bitrate_bps: i32,
@@ -118,13 +121,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_off_with_reviewed_budget_values() {
+    fn default_is_on_with_reviewed_budget_values() {
         let config = FecConfig::default();
-        assert!(!config.enabled);
-        assert_eq!(config.fixed_loss_perc, 10);
+        assert!(config.enabled, "P6 default is on");
+        assert_eq!(config.fixed_loss_perc, 20);
         assert_eq!(config.bitrate_bps, 32_000);
         assert_eq!(config.max_avg_bitrate_bps, 40_000);
         config.validate().unwrap();
+        let off = FecConfig {
+            enabled: false,
+            ..FecConfig::default()
+        };
+        assert!(!off.enabled);
     }
 
     #[test]

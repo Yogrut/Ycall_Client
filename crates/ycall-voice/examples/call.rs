@@ -401,7 +401,7 @@ fn parse_args() -> Result<Args, String> {
                      \x20      [--catchup-stop-ms 40] [--catchup-cooldown-ms 200] [--catchup-low-dbfs -40]\n\
                      \x20      [--catchup-emergency|--no-catchup-emergency]\n\
                      \x20      [--no-reconnect] [--reconnect-timeout-ms 60000]\n\
-                     \x20      [--fec|--no-fec（默认关）] [--fec-loss-percent 10]\n\
+                     \x20      [--fec|--no-fec（默认开）] [--fec-loss-percent 20]\n\
                      \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav] [--dump-arrivals FILE.csv]"
                 );
                 std::process::exit(0);
@@ -621,7 +621,7 @@ async fn run_async() -> Result<(), String> {
             args.fec.max_avg_bitrate_bps / 1000,
         );
     } else {
-        println!("FEC: 关（默认，28 kbps，无 LBRR；DTX 关）");
+        println!("FEC: 关（--no-fec，28 kbps，无 LBRR；DTX 关）");
     }
     match (&args.input_device, &args.output_device) {
         (Some(input), Some(output)) => {
