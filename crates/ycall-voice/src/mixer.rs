@@ -47,6 +47,8 @@ pub struct MixerStats {
 pub struct MixerTotals {
     pub played: u64,
     pub fec_recovered: u64,
+    pub fec_attempted: u64,
+    pub fec_failed: u64,
     pub plc_frames: u64,
     pub silence_ticks: u64,
     pub duplicates: u64,
@@ -74,6 +76,8 @@ impl MixerTotals {
     fn add(&mut self, stats: &JitterStats) {
         self.played += stats.played;
         self.fec_recovered += stats.fec_recovered;
+        self.fec_attempted += stats.fec_attempted;
+        self.fec_failed += stats.fec_failed;
         self.plc_frames += stats.plc_frames;
         self.silence_ticks += stats.silence_ticks;
         self.duplicates += stats.duplicates;

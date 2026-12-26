@@ -86,6 +86,7 @@ struct Args {
     dump_arrivals: Option<std::path::PathBuf>,
     no_reconnect: bool,
     reconnect_timeout_ms: u64,
+    fec: ycall_voice::FecConfig,
 }
 
 #[cfg(windows)]
@@ -132,6 +133,8 @@ fn parse_args() -> Result<Args, String> {
     let mut dump_arrivals: Option<std::path::PathBuf> = None;
     let mut no_reconnect = false;
     let mut reconnect_timeout_ms = ycall_core::ReconnectPolicy::default().total_timeout_ms;
+    let mut fec_enabled = ycall_voice::FecConfig::default().enabled;
+    let mut fec_loss_perc = ycall_voice::fec::DEFAULT_FEC_FIXED_LOSS_PERC;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
     while index < raw.len() {
@@ -347,6 +350,15 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| format!("--catchup-emergency-hold-ms 需要整数：{value}"))?;
             }
             "--no-reconnect" => no_reconnect = true,
+            "--fec" => fec_enabled = true,
+            "--no-fec" => fec_enabled = false,
+            "--fec-loss-percent" => {
+                let value = raw.get(index).ok_or("--fec-loss-percent 缺少值")?;
+                index += 1;
+                fec_loss_perc = value
+                    .parse::<u8>()
+                    .map_err(|_| format!("--fec-loss-percent 需要 0..=30 的整数：{value}"))?;
+            }
             "--reconnect-timeout-ms" => {
                 let value = raw.get(index).ok_or("--reconnect-timeout-ms 缺少值")?;
                 index += 1;
@@ -389,6 +401,7 @@ fn parse_args() -> Result<Args, String> {
                      \x20      [--catchup-stop-ms 40] [--catchup-cooldown-ms 200] [--catchup-low-dbfs -40]\n\
                      \x20      [--catchup-emergency|--no-catchup-emergency]\n\
                      \x20      [--no-reconnect] [--reconnect-timeout-ms 60000]\n\
+                     \x20      [--fec|--no-fec（默认关）] [--fec-loss-percent 10]\n\
                      \x20      [--dump-sent FILE.wav] [--dump-mix FILE.wav] [--dump-arrivals FILE.csv]"
                 );
                 std::process::exit(0);
@@ -401,6 +414,13 @@ fn parse_args() -> Result<Args, String> {
         // silent no-op, so follow base automatically (plan: min follows base).
         jitter_min_ms = jitter_base_ms;
     }
+    let fec = ycall_voice::FecConfig {
+        enabled: fec_enabled,
+        fixed_loss_perc: fec_loss_perc,
+        ..ycall_voice::FecConfig::default()
+    };
+    fec.validate()
+        .map_err(|error| format!("FEC 参数无效：{error}"))?;
     if list_devices {
         return Ok(Args {
             server: String::new(),
@@ -435,6 +455,7 @@ fn parse_args() -> Result<Args, String> {
             dump_arrivals,
             no_reconnect,
             reconnect_timeout_ms,
+            fec,
         });
     }
     if !(1..=5).contains(&playback_target_frames) {
@@ -516,6 +537,7 @@ fn parse_args() -> Result<Args, String> {
         dump_arrivals,
         no_reconnect,
         reconnect_timeout_ms,
+        fec,
     })
 }
 
@@ -591,6 +613,16 @@ async fn run_async() -> Result<(), String> {
         reconnect_policy.jitter_percent,
         reconnect_policy.total_timeout_ms,
     );
+    if args.fec.enabled {
+        println!(
+            "FEC: 开（Opus in-band LBRR，固定 packet_loss_perc={}%；目标 {} kbps；1s 平均上限 {} kbps；DTX 关；反馈自适应未启用）",
+            args.fec.fixed_loss_perc,
+            args.fec.bitrate_bps / 1000,
+            args.fec.max_avg_bitrate_bps / 1000,
+        );
+    } else {
+        println!("FEC: 关（默认，28 kbps，无 LBRR；DTX 关）");
+    }
     match (&args.input_device, &args.output_device) {
         (Some(input), Some(output)) => {
             println!("设备: 输入 `{input}` / 输出 `{output}`（按名称选择，找不到会回退默认并警告）")
@@ -780,6 +812,7 @@ async fn run_async() -> Result<(), String> {
         dump_mix: args.dump_mix.clone(),
         dump_arrivals: args.dump_arrivals.clone(),
         reconnect: reconnect_policy,
+        fec: args.fec.clone(),
         ..CallConfig::default()
     };
     call_config.mixer.jitter = jitter_config;
@@ -907,7 +940,7 @@ async fn run_async() -> Result<(), String> {
         }
         None => {
             println!(
-                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC 段中 {} / 段尾 {}（总 {}），FEC {}；追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（丢 {} 帧）；underrun {}；stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）",
+                "通话结束：发送 {} 帧，接收 {} 帧；丢包 late {} / overflow {} / duplicates {}；PLC 段中 {} / 段尾 {}（总 {}），FEC 恢复 {} / 尝试 {} / 失败 {}；追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（丢 {} 帧）；underrun {}；stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）",
                 final_stats.sent_frames,
                 final_stats.recv_frames,
                 final_stats.mixer_totals.late,
@@ -917,6 +950,8 @@ async fn run_async() -> Result<(), String> {
                 final_stats.mixer_totals.plc_tail_frames,
                 final_stats.mixer_totals.plc_frames,
                 final_stats.mixer_totals.fec_recovered,
+                final_stats.mixer_totals.fec_attempted,
+                final_stats.mixer_totals.fec_failed,
                 final_stats.mixer_totals.catchup_activations,
                 final_stats.mixer_totals.catchup_dropped_frames,
                 final_stats.mixer_totals.catchup_emergency_events,
@@ -966,6 +1001,15 @@ fn print_stats(
     let recv_delta = current.recv_frames.saturating_sub(previous.recv_frames);
     let sent_rate = sent_delta as f64 / delta_seconds.max(0.001);
     let recv_rate = recv_delta as f64 / delta_seconds.max(0.001);
+    let fec_delta = current
+        .mixer_totals
+        .fec_recovered
+        .saturating_sub(previous.mixer_totals.fec_recovered);
+    let fec_attempted_delta = current
+        .mixer_totals
+        .fec_attempted
+        .saturating_sub(previous.mixer_totals.fec_attempted);
+    let fec_failed = current.mixer_totals.fec_failed;
     let target = match current.jitter_target_delay_ms {
         Some(ms) => format!("{ms} ms"),
         None => "—".to_owned(),
@@ -1058,7 +1102,7 @@ fn print_stats(
         None => "RTT —（无样本）".to_owned(),
     };
     println!(
-        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC {} / silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{} | {} | 追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（{} 帧）{}{}",
+        "[{:6.1}s] {} | 发送 {:.0}/s（累计 {}）| 接收 {:.0}/s（累计 {}，队列丢弃 {}）| 丢包: late {} / overflow {} / dup {} | PLC 中 {} / 尾 {}（总 {}）/ FEC 恢复 {}/s（累计 {}，尝试 {}/s，失败 {}）/ silence {} | 抖动目标 {}，缓冲 {} 包（最大 {}，单 speaker 最大 {}）| 水位 {:.2} 帧（min {:.2} / max {:.2}）| underrun {} | capture 丢帧 {} | 错误 send {} / encode {} / recv {} | stream_errors {}（Xrun {} / DeviceChanged {} / 其他 {}）| mute={} deafen={} | 输入RMS 当前 {}（{} dBFS）/ 最近1s最大 {}（{} dBFS）| 门控 {} | VAD跳过 {} / PTT松开 {} / 预滚补发 {}{} | {} | 追赶 激活 {} / 低能量丢帧 {} / 兜底 {} 次（{} 帧）{}{}",
         elapsed,
         current.phase.name(),
         sent_rate,
@@ -1072,7 +1116,10 @@ fn print_stats(
         current.mixer_totals.plc_mid_frames,
         current.mixer_totals.plc_tail_frames,
         current.mixer_totals.plc_frames,
+        fec_delta,
         current.mixer_totals.fec_recovered,
+        fec_attempted_delta,
+        fec_failed,
         current.mixer_totals.silence_ticks,
         target,
         current.jitter_buffered_packets,

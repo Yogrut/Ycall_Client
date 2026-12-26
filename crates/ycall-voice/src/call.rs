@@ -24,12 +24,13 @@
 //! playout delay.
 
 use crate::arrival_dump::{ArrivalDumpHandle, ArrivalSink};
-use crate::codec::{FRAME_SAMPLES, VoiceEncoder};
+use crate::codec::{DEFAULT_BITRATE, FRAME_SAMPLES, VoiceEncoder};
 use crate::dump::{DumpCounters, DumpHandle, DumpSink};
 use crate::events::{
     JitterEvent, JitterEventConfig, JitterEventDetector, JitterEventKind, JitterSample,
     format_jitter_event,
 };
+use crate::fec::{FecBudget, FecConfig};
 use crate::mixer::{Mixer, MixerConfig, MixerStats, MixerTotals};
 use crate::session::{AudioFrame, RttStats, RttTracker, VoiceSession};
 use crate::wallclock::{format_unix_ms_utc, now_unix_ms};
@@ -799,6 +800,8 @@ pub struct CallConfig {
     pub dump_arrivals: Option<PathBuf>,
     /// Control/UDP reconnect thresholds and retry policy (6a).
     pub reconnect: ReconnectPolicy,
+    /// 7a P1: opt-in fixed Opus in-band FEC (default off until P6).
+    pub fec: FecConfig,
 }
 
 impl Default for CallConfig {
@@ -815,6 +818,7 @@ impl Default for CallConfig {
             dump_mix: None,
             dump_arrivals: None,
             reconnect: ReconnectPolicy::default(),
+            fec: FecConfig::default(),
         }
     }
 }
@@ -1641,6 +1645,7 @@ fn spawn_send_task(
     dump_sent: Option<DumpSink>,
     vad_config: VadConfig,
     ptt_release_delay_ms: u32,
+    fec: FecConfig,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut encoder = match VoiceEncoder::new() {
@@ -1650,6 +1655,12 @@ fn spawn_send_task(
                 return;
             }
         };
+        if let Err(error) = encoder.apply_fec(&fec) {
+            shared.fail(&format!("无法配置 Opus FEC：{error}"));
+            return;
+        }
+        let mut fec_budget = FecBudget::new(fec.max_avg_bitrate_bps);
+        let mut fec_fallback = false;
         let mut scheduler = SendScheduler::new(vad_config.pre_roll_frames);
         let mut vad = VadGate::new(vad_config);
         let mut ptt = PttGate::new(ptt_release_delay_ms);
@@ -1713,6 +1724,27 @@ fn spawn_send_task(
                     }
                     match encoder.encode(&outgoing.pcm) {
                         Ok(packet) => {
+                            if fec.enabled
+                                && !fec_fallback
+                                && fec_budget.observe_at(packet.len(), std::time::Instant::now())
+                            {
+                                fec_fallback = true;
+                                let off = FecConfig {
+                                    enabled: false,
+                                    ..fec.clone()
+                                };
+                                if let Err(error) = encoder.apply_fec(&off) {
+                                    shared.fail(&format!("无法回退 Opus FEC：{error}"));
+                                    return;
+                                }
+                                println!(
+                                    "[{}] fec_budget_fallback: FEC 平均码率 {} bps 超过上限 {} bps，本通话回退 FEC off / {:.0} kbps",
+                                    format_unix_ms_utc(now_unix_ms()),
+                                    fec_budget.last_bps(),
+                                    fec.max_avg_bitrate_bps,
+                                    DEFAULT_BITRATE as f64 / 1000.0,
+                                );
+                            }
                             let session = send_slot
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
@@ -1953,6 +1985,7 @@ where
         dump_sent_sink.clone(),
         vad_config,
         ptt_release_delay_ms,
+        config.fec.clone(),
     );
 
     let mut media = Some(MediaTasks::spawn(
@@ -3023,6 +3056,11 @@ mod tests {
         assert_eq!(config.mixer.jitter.end_grace_ms, 60);
         assert!(config.mixer.jitter.catchup.enabled);
         assert!(config.mixer.jitter.catchup.emergency_enabled);
+        // 7a P1: fixed FEC is opt-in; P6 will switch the default later.
+        assert!(!config.fec.enabled);
+        assert_eq!(config.fec.fixed_loss_perc, 10);
+        assert_eq!(config.fec.bitrate_bps, 32_000);
+        assert_eq!(config.fec.max_avg_bitrate_bps, 40_000);
     }
 
     #[test]

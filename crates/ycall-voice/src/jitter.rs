@@ -368,6 +368,11 @@ pub struct JitterStats {
     pub pushed: u64,
     pub played: u64,
     pub fec_recovered: u64,
+    /// Consecutive-missing frames where the next packet carried LBRR and a
+    /// `decode_fec` was attempted.
+    pub fec_attempted: u64,
+    /// LBRR was present but `decode_fec` failed; the frame fell back to PLC.
+    pub fec_failed: u64,
     pub plc_frames: u64,
     pub silence_ticks: u64,
     pub duplicates: u64,
@@ -1015,19 +1020,26 @@ impl JitterBuffer {
             self.stats.silence_ticks += 1;
             return JitterOutput::Silence;
         }
-        if let Some(next) = self
+        let next = self
             .packets
             .get(&(self.next_rel + 1))
-            .map(|p| p.opus.clone())
-        {
-            // Only count this as FEC recovery when the next packet actually
-            // carries LBRR; otherwise decode_fec would just behave like PLC and
-            // the report would show FEC counts for an encoder without FEC.
-            if opus_codec::packet_has_lbrr(&next).unwrap_or(false)
-                && let Ok(pcm) = decoder.decode_fec(&next)
-            {
-                self.stats.fec_recovered += 1;
-                return JitterOutput::Concealed(pcm);
+            .filter(|packet| Some(packet.epoch) == self.epoch)
+            .map(|packet| packet.opus.clone());
+        if let Some(next) = next {
+            // Only count/attempt FEC when the next packet is from this epoch,
+            // carries LBRR, and is actually adjacent; otherwise decode_fec
+            // would just behave like PLC and falsely report FEC counts.
+            if opus_codec::packet_has_lbrr(&next).unwrap_or(false) {
+                self.stats.fec_attempted += 1;
+                match decoder.decode_fec(&next) {
+                    Ok(pcm) => {
+                        self.stats.fec_recovered += 1;
+                        return JitterOutput::Concealed(pcm);
+                    }
+                    Err(_) => {
+                        self.stats.fec_failed += 1;
+                    }
+                }
             }
         }
         match decoder.decode(None) {
@@ -1315,6 +1327,8 @@ mod tests {
         let outputs = drive(&mut jitter, &mut decoder, base, events, 280);
         assert_eq!(non_silent_pattern(&outputs), "FFFFFFFFCFFF");
         assert_eq!(jitter.stats().fec_recovered, 1);
+        assert_eq!(jitter.stats().fec_attempted, 1);
+        assert_eq!(jitter.stats().fec_failed, 0);
         assert_eq!(jitter.stats().plc_frames, 0);
     }
 
@@ -1335,6 +1349,8 @@ mod tests {
         assert_eq!(non_silent_pattern(&outputs), "FFFFFFFFCCFF");
         assert_eq!(jitter.stats().plc_frames, 1);
         assert_eq!(jitter.stats().fec_recovered, 1);
+        assert_eq!(jitter.stats().fec_attempted, 1);
+        assert_eq!(jitter.stats().fec_failed, 0);
     }
 
     #[test]
@@ -1354,6 +1370,8 @@ mod tests {
         assert_eq!(non_silent_pattern(&outputs), "FFFFCCCCCFFFF");
         assert_eq!(jitter.stats().plc_frames, 5);
         assert_eq!(jitter.stats().fec_recovered, 0);
+        assert_eq!(jitter.stats().fec_attempted, 0);
+        assert_eq!(jitter.stats().fec_failed, 0);
         assert_eq!(jitter.stats().resyncs, 1);
         assert!(outputs.contains(&JitterOutput::Silence));
     }

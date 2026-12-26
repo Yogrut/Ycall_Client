@@ -7,6 +7,7 @@ pub mod codec;
 mod dump;
 mod events;
 pub mod fake_audio;
+pub mod fec;
 pub mod jitter;
 pub mod mixer;
 pub mod replay;
@@ -22,6 +23,7 @@ pub use codec::{
     DEFAULT_BITRATE, FRAME_SAMPLES, MAX_OPUS_PAYLOAD, SAMPLE_RATE, VoiceDecoder, VoiceEncoder,
 };
 pub use fake_audio::FakeAudio;
+pub use fec::FecConfig;
 pub use jitter::{JitterBuffer, JitterConfig, JitterOutput, JitterPacket, JitterStats, TargetMode};
 pub use mixer::{Mixer, MixerConfig, MixerStats, MixerTotals};
 pub use session::{AudioFrame, RttStats, VoiceSession};

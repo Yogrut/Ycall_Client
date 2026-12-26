@@ -1,6 +1,7 @@
 //! Opus encode/decode for the native voice transport: 48 kHz mono, 20 ms
 //! (960-sample) frames, VoIP application. Audio devices, jitter buffers and
 //! mixing are out of scope; every speaker gets their own [`VoiceDecoder`].
+use crate::fec::FecConfig;
 use opus_codec::{
     Application, Bitrate, Channels, Complexity, Decoder, Encoder, SampleRate, Signal,
 };
@@ -69,6 +70,22 @@ impl VoiceEncoder {
         self.inner
             .set_dtx(enabled)
             .map_err(|error| format!("无法设置 Opus DTX：{error}"))
+    }
+
+    /// Apply the P1 fixed-FEC policy: FEC off keeps the original 28 kbps
+    /// path; FEC on uses the configured target bitrate, fixed loss hint and
+    /// always keeps DTX off. Returns the bitrate actually requested.
+    pub fn apply_fec(&mut self, config: &FecConfig) -> Result<(), String> {
+        if config.enabled {
+            self.set_bitrate(config.bitrate_bps)?;
+            self.set_inband_fec(true)?;
+            self.set_packet_loss_perc(i32::from(config.fixed_loss_perc))?;
+        } else {
+            self.set_bitrate(DEFAULT_BITRATE)?;
+            self.set_inband_fec(false)?;
+            self.set_packet_loss_perc(0)?;
+        }
+        self.set_dtx(false)
     }
 
     /// `true` = VBR (libopus default), `false` = CBR.
@@ -320,6 +337,34 @@ mod tests {
         assert!(
             snr_fec > snr_without + 3.0,
             "FEC recovery should beat PLC: {snr_fec:.2} dB vs {snr_without:.2} dB"
+        );
+    }
+
+    #[test]
+    fn apply_fec_configures_controls_and_restores_the_off_path() {
+        let mut encoder = VoiceEncoder::new().unwrap();
+        let on = FecConfig {
+            enabled: true,
+            fixed_loss_perc: 10,
+            ..FecConfig::default()
+        };
+        encoder.apply_fec(&on).unwrap();
+        assert!(encoder.inner.inband_fec().unwrap());
+        assert_eq!(encoder.inner.packet_loss_perc().unwrap(), 10);
+        assert!(!encoder.inner.dtx().unwrap());
+        assert_eq!(encoder.inner.bitrate().unwrap(), Bitrate::Custom(32_000));
+
+        let off = FecConfig {
+            enabled: false,
+            ..FecConfig::default()
+        };
+        encoder.apply_fec(&off).unwrap();
+        assert!(!encoder.inner.inband_fec().unwrap());
+        assert_eq!(encoder.inner.packet_loss_perc().unwrap(), 0);
+        assert!(!encoder.inner.dtx().unwrap());
+        assert_eq!(
+            encoder.inner.bitrate().unwrap(),
+            Bitrate::Custom(DEFAULT_BITRATE)
         );
     }
 }
