@@ -469,6 +469,16 @@ fn p0_no_loss_acceptance() {
             fec: true,
             hint: 10,
         },
+        EncoderSpec {
+            bitrate: 32_000,
+            fec: true,
+            hint: 20,
+        },
+        EncoderSpec {
+            bitrate: 32_000,
+            fec: true,
+            hint: 30,
+        },
     ];
     let no_drop = vec![false; FRAMES];
     let mut rows = Vec::new();
@@ -512,31 +522,33 @@ fn p0_no_loss_acceptance() {
     );
     for (label, tmin, tmed, tmax, late, overflow, fec, seg, kbps, lbrr, delay, max_pkt) in &rows {
         eprintln!(
-            "{label} | {tmin}/{tmed}/{tmax} | {late} | {overflow} | {fec} | 0 | {seg:.2} dB | {kbps:.2} | {lbrr:.1}% | {delay} | {max_pkt}"
+            "{label} | {tmin}/{tmed}/{tmax} | {late} | {overflow} | {fec} | 0 | {seg:.3} dB | {kbps:.2} | {lbrr:.1}% | {delay} | {max_pkt}"
         );
     }
     let off32 = &rows[1];
-    let on32 = &rows[2];
-    let diff = on32.7 - off32.7;
-    eprintln!(
-        "ACCEPTANCE: FEC on32(segSNR {:.2}) - FEC off32(segSNR {:.2}) = {diff:+.2} dB (limit |diff| <= 0.3 dB); FEC recovered={} (must be 0); target traces identical={}",
-        on32.7,
-        off32.7,
-        on32.6,
-        target_traces[0] == target_traces[1] && target_traces[1] == target_traces[2]
-    );
     assert_eq!(target_traces[0], target_traces[1]);
-    assert_eq!(target_traces[1], target_traces[2]);
-    assert!(
-        diff.abs() <= 0.3,
-        "no-loss segSNR difference too large: {diff:.3} dB"
-    );
-    assert!(
-        on32.8 <= 40.0,
-        "payload bitrate over 40 kbps cap: {:.2}",
-        on32.8
-    );
-    assert!(on32.6 == 0);
+    for (index, (label, _hint)) in [("hint10", 10u8), ("hint20", 20), ("hint30", 30)]
+        .into_iter()
+        .enumerate()
+    {
+        let on32 = &rows[2 + index];
+        let diff = on32.7 - off32.7;
+        eprintln!(
+            "ACCEPTANCE {label}: FEC on32(segSNR {:.3}) - FEC off32(segSNR {:.3}) = {diff:+.3} dB (limit |diff| <= 0.3 dB); FEC recovered={} (must be 0); payload={:.2} kbps; LBRR={:.1}%; max_pkt={}",
+            on32.7, off32.7, on32.6, on32.8, on32.9, on32.11,
+        );
+        assert_eq!(target_traces[1], target_traces[2 + index]);
+        assert!(
+            diff.abs() <= 0.3,
+            "{label}: no-loss segSNR difference too large: {diff:.3} dB"
+        );
+        assert!(
+            on32.8 <= 40.0,
+            "{label}: payload bitrate over 40 kbps cap: {:.2}",
+            on32.8
+        );
+        assert_eq!(on32.6, 0, "{label}: fec_recovered must be 0 without loss");
+    }
 }
 
 #[test]
