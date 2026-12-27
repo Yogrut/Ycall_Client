@@ -9,7 +9,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tokio-tungstenite = { version = "=0.29.0", features = ["native-tls"] }
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "__rustls-tls"] }
 futures-util = { version = "0.3", features = ["sink"] }
 p256 = { version = "=0.13.2", features = ["ecdsa"] }
 rand = "0.8"
@@ -17,3 +17,12 @@ sha2 = "0.10"
 base64 = "0.22"
 zeroize = "1"
 url = "2"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+x509-parser = "=0.18.1"
+uuid = "=1.29.2"
+
+[dev-dependencies]
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+# Test-only: let synthetic TLS 1.2 servers prove the production client refuses them.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
