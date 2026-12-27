@@ -1,11 +1,16 @@
-//! File loopback over a real feat/voice-v2 Server: synthesize (or read a WAV)
+//! File loopback over a real feat/tls-server Server: synthesize (or read a WAV)
 //! a test signal, encode it with Opus, send it from client A through the
 //! Server, decode what client B receives, write a WAV and print a report.
 //!
-//! Run (with a Server listening on 127.0.0.1:3040 that has a voice channel):
-//!   cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --out loopback.wav
-//!   cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --wav input.wav --out loopback.wav
-//!   cargo run -p ycall-voice --example loopback -- --loss 0.1 --out loopback.wav
+//! Run (with a Server listening on an explicit HOST:PORT that has a voice channel):
+//!   cargo run -p ycall-voice --example loopback -- --server HOST:PORT --out loopback.wav
+//!   cargo run -p ycall-voice --example loopback -- --server HOST:PORT --wav input.wav --out loopback.wav
+//!   cargo run -p ycall-voice --example loopback -- --server HOST:PORT --loss 0.1 --out loopback.wav
+//!
+//! `--server` defaults to https; first use shows the server certificate SPKI
+//! fingerprint and waits for console confirmation. For automated/local legacy
+//! runs use `--trust-fingerprint <43>` or `--allow-insecure` with a loopback
+//! `http://` server (plaintext is accepted only for loopback with the flag).
 //!
 //! Only 48 kHz mono 16-bit PCM WAV input is accepted. Identities use a
 //! pass-through test KeyProtection, so this works on Linux as well.
@@ -42,23 +47,31 @@ struct Args {
     wav: Option<PathBuf>,
     /// Simulated downlink loss rate, 0.0..=1.0.
     loss: f64,
+    allow_insecure: bool,
+    trust_fingerprint: Option<String>,
 }
 
 fn print_usage() {
     println!(
-        "用法: loopback [--server http://127.0.0.1:3040] [--out voice-loopback.wav] [--wav input.wav] [--loss 0.1]"
+        "用法: loopback --server HOST:PORT [--allow-insecure（仅回环明文）] [--trust-fingerprint <43位指纹>] [--out voice-loopback.wav] [--wav input.wav] [--loss 0.1]"
     );
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
-    let mut server = "http://127.0.0.1:3040".to_owned();
+    let mut server: Option<String> = None;
     let mut out = PathBuf::from("voice-loopback.wav");
     let mut wav = None;
     let mut loss = 0.0f64;
+    let mut allow_insecure = false;
+    let mut trust_fingerprint: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--server" => server = args.next().ok_or("--server 缺少值")?,
+            "--server" => server = Some(args.next().ok_or("--server 缺少值")?),
+            "--allow-insecure" => allow_insecure = true,
+            "--trust-fingerprint" => {
+                trust_fingerprint = Some(args.next().ok_or("--trust-fingerprint 缺少 43 位指纹")?);
+            }
             "--out" => out = PathBuf::from(args.next().ok_or("--out 缺少值")?),
             "--wav" => wav = Some(PathBuf::from(args.next().ok_or("--wav 缺少值")?)),
             "--loss" => {
@@ -78,10 +91,12 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        server,
+        server: server.ok_or("缺少 --server HOST:PORT")?,
         out,
         wav,
         loss,
+        allow_insecure,
+        trust_fingerprint,
     })
 }
 
@@ -293,10 +308,39 @@ async fn wait_status(
     }
 }
 
+fn console_trust_confirm() -> ycall_core::TrustConfirm {
+    use std::io::{BufRead, Write};
+    std::sync::Arc::new(|prompt: &ycall_core::TrustPrompt| {
+        println!();
+        println!("==== 首次连接 / 重新确认服务器指纹 ====");
+        println!("服务器 UUID: {}", prompt.server_id);
+        println!("证书 SPKI SHA-256 指纹: {}", prompt.fingerprint);
+        if !prompt.previous_fingerprints.is_empty() {
+            println!(
+                "此前保存的指纹: {}",
+                prompt.previous_fingerprints.join("、")
+            );
+        }
+        println!("请与服务器管理员显示的指纹逐字核对；确认后才会发送认证和密码。");
+        print!("信任并继续？输入 y 确认，其他任意输入取消: ");
+        std::io::stdout()
+            .flush()
+            .map_err(|error| error.to_string())?;
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?;
+        Ok(line.trim().eq_ignore_ascii_case("y") || line.trim().eq_ignore_ascii_case("yes"))
+    })
+}
+
 async fn connect_client(
     server: &str,
     directory: PathBuf,
     nickname: &str,
+    allow_insecure: bool,
+    trust_fingerprint: Option<&str>,
 ) -> Result<(Connection, Identity), String> {
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let identity = Identity::load(&directory, &PLAIN_PROTECTION)?;
@@ -305,7 +349,10 @@ async fn connect_client(
         nickname: nickname.into(),
         ..Default::default()
     };
-    let options = bookmark_options(&bookmark, &PLAIN_PROTECTION)?;
+    let mut options = bookmark_options(&bookmark, &PLAIN_PROTECTION)?;
+    options.allow_insecure = allow_insecure;
+    options.trust_fingerprint = trust_fingerprint.map(str::to_owned);
+    options.trust_confirm = Some(console_trust_confirm());
     let connection = Connection::start_with(directory, options, &PLAIN_PROTECTION)?;
     wait_status(&connection, "登录", |status| {
         status.phase == "connected" && status.snapshot.is_some()
@@ -394,10 +441,22 @@ async fn main() -> Result<(), String> {
             .map_err(|error| error.to_string())?
             .as_nanos()
     ));
-    let (connection_a, identity_a) =
-        connect_client(&args.server, base.join("a"), "loopback-a").await?;
-    let (connection_b, identity_b) =
-        connect_client(&args.server, base.join("b"), "loopback-b").await?;
+    let (connection_a, identity_a) = connect_client(
+        &args.server,
+        base.join("a"),
+        "loopback-a",
+        args.allow_insecure,
+        args.trust_fingerprint.as_deref(),
+    )
+    .await?;
+    let (connection_b, identity_b) = connect_client(
+        &args.server,
+        base.join("b"),
+        "loopback-b",
+        args.allow_insecure,
+        args.trust_fingerprint.as_deref(),
+    )
+    .await?;
     join_voice_channel(&connection_a).await?;
     join_voice_channel(&connection_b).await?;
 

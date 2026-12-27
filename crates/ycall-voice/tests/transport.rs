@@ -1,4 +1,4 @@
-//! End-to-end test against the real `feat/voice-v2` server.
+//! End-to-end test against the real `feat/tls-server` server.
 //!
 //! Ignored by default. Build the server, point YCALL_SERVER_BIN at its exe and:
 //!   cargo test -p ycall-voice --test transport -- --ignored --nocapture
@@ -53,7 +53,7 @@ fn free_udp_port() -> u16 {
 #[allow(clippy::zombie_processes)] // the Child is owned by `Server`, whose Drop kills and waits
 fn start_server() -> Server {
     let binary = std::env::var("YCALL_SERVER_BIN")
-        .expect("YCALL_SERVER_BIN must point to a built feat/voice-v2 ycall-server executable");
+        .expect("YCALL_SERVER_BIN must point to a built feat/tls-server ycall-server executable");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -67,11 +67,11 @@ fn start_server() -> Server {
         .env("YCALL_DATABASE", directory.join("ycall.sqlite3"))
         .env(
             "YCALL_ALLOWED_ORIGINS",
-            format!("http://127.0.0.1:{tcp_port},http://127.0.0.1:5173"),
+            format!("https://127.0.0.1:{tcp_port},https://127.0.0.1:5173"),
         )
         .env(
             "YCALL_SERVER_ORIGINS",
-            format!("http://127.0.0.1:{tcp_port}"),
+            format!("https://127.0.0.1:{tcp_port}"),
         )
         .env("YCALL_MEDIA_BIND", "127.0.0.1")
         .env("YCALL_MEDIA_PORT", media_port.to_string())
@@ -121,11 +121,12 @@ async fn connect_client(port: u16, directory: PathBuf, nickname: &str) -> (Conne
     std::fs::create_dir_all(&directory).unwrap();
     let identity = Identity::load(&directory, &PLAIN_PROTECTION).unwrap();
     let bookmark = Bookmark {
-        address: format!("http://127.0.0.1:{port}"),
+        address: format!("https://127.0.0.1:{port}"),
         nickname: nickname.into(),
         ..Default::default()
     };
-    let options = bookmark_options(&bookmark, platform()).unwrap();
+    let mut options = bookmark_options(&bookmark, platform()).unwrap();
+    options.trust_confirm = Some(std::sync::Arc::new(|_| Ok(true)));
     let connection = Connection::start_with(directory, options, &PLAIN_PROTECTION).unwrap();
     wait_status(&connection, "welcome", |status| {
         status.phase == "connected" && status.snapshot.is_some()
@@ -135,8 +136,8 @@ async fn connect_client(port: u16, directory: PathBuf, nickname: &str) -> (Conne
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server"]
-async fn two_clients_exchange_audio_over_the_real_voice_v2_server() {
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server"]
+async fn two_clients_exchange_audio_over_the_real_tls_server() {
     let server = start_server();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

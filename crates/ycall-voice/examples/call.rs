@@ -1,11 +1,16 @@
 //! 5a command-line call example: joins a voice channel on a real
-//! `feat/voice-v2` server and runs the real audio path there and back.
+//! `feat/tls-server` server and runs the real audio path there and back.
 //!
 //!   cargo run --release -p ycall-voice --example call -- \
-//!     --server http://127.0.0.1:3040 --channel 语音 --nickname alice
+//!     --server https://127.0.0.1:3040 --channel 语音 --nickname alice
 //!
 //! Optional: `--data-dir DIR` (default `%LOCALAPPDATA%\Ycall\Desktop`),
 //! `--seconds N` (run N seconds after Live, then stop; default: until Ctrl+C).
+//! TLS trust: first use prints the SPKI fingerprint and waits for console
+//! confirmation; `--trust-fingerprint <43>` presets it, `--reset-pin <uuid>`
+//! explicitly forgets a UUID's pins. HTTP/WS needs `--allow-insecure` and is
+//! accepted only for loopback (legacy tests). `--server` accepts host:port
+//! (default https) or an explicit https/wss URL.
 //!
 //! 5b options: `--list-devices`, `--input-device NAME`, `--output-device NAME`,
 //! `--ptt` (hold SPACE to talk), `--no-vad`, `--vad-threshold N`,
@@ -87,6 +92,9 @@ struct Args {
     no_reconnect: bool,
     reconnect_timeout_ms: u64,
     fec: ycall_voice::FecConfig,
+    allow_insecure: bool,
+    trust_fingerprint: Option<String>,
+    reset_pin: Option<String>,
 }
 
 #[cfg(windows)]
@@ -135,6 +143,9 @@ fn parse_args() -> Result<Args, String> {
     let mut reconnect_timeout_ms = ycall_core::ReconnectPolicy::default().total_timeout_ms;
     let mut fec_enabled = ycall_voice::FecConfig::default().enabled;
     let mut fec_loss_perc = ycall_voice::fec::DEFAULT_FEC_FIXED_LOSS_PERC;
+    let mut allow_insecure = false;
+    let mut trust_fingerprint: Option<String> = None;
+    let mut reset_pin: Option<String> = None;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
     while index < raw.len() {
@@ -350,6 +361,19 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| format!("--catchup-emergency-hold-ms 需要整数：{value}"))?;
             }
             "--no-reconnect" => no_reconnect = true,
+            "--allow-insecure" => allow_insecure = true,
+            "--trust-fingerprint" => {
+                trust_fingerprint = Some(
+                    raw.get(index)
+                        .ok_or("--trust-fingerprint 缺少 43 位 SPKI SHA-256 指纹")?
+                        .clone(),
+                );
+                index += 1;
+            }
+            "--reset-pin" => {
+                reset_pin = Some(raw.get(index).ok_or("--reset-pin 缺少服务器 UUID")?.clone());
+                index += 1;
+            }
             "--fec" => fec_enabled = true,
             "--no-fec" => fec_enabled = false,
             "--fec-loss-percent" => {
@@ -388,8 +412,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "用法: call --server http://HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
+                    "用法: call --server HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
                      \x20      [--data-dir DIR] [--seconds N]\n\
+                     \x20      [--trust-fingerprint <43 位 SPKI SHA-256 指纹>] [--reset-pin <服务器 UUID>]\n\
+                     \x20      [--allow-insecure（仅回环明文，默认拒绝）]\n\
                      \x20      [--list-devices] [--input-device NAME] [--output-device NAME]\n\
                      \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]\n\
                      \x20      [--playback-target-frames 1..5] [--jitter-base-ms N] [--jitter-min-ms N]\n\
@@ -456,6 +482,9 @@ fn parse_args() -> Result<Args, String> {
             no_reconnect,
             reconnect_timeout_ms,
             fec,
+            allow_insecure,
+            trust_fingerprint,
+            reset_pin,
         });
     }
     if !(1..=5).contains(&playback_target_frames) {
@@ -496,6 +525,15 @@ fn parse_args() -> Result<Args, String> {
     }
     let server = server.ok_or("缺少 --server")?;
     let server = ycall_core::origin(&server)?;
+    if trust_fingerprint
+        .as_deref()
+        .is_some_and(|value| !ycall_core::tls::is_valid_fingerprint(value))
+    {
+        return Err("--trust-fingerprint 必须是 43 位 base64url SPKI SHA-256 指纹".into());
+    }
+    if let Some(uuid) = reset_pin.as_deref() {
+        ycall_core::tls::validate_server_id(uuid)?;
+    }
     let channel = channel.ok_or("缺少 --channel")?;
     if channel.trim().is_empty() {
         return Err("--channel 不能为空".into());
@@ -538,6 +576,9 @@ fn parse_args() -> Result<Args, String> {
         no_reconnect,
         reconnect_timeout_ms,
         fec,
+        allow_insecure,
+        trust_fingerprint,
+        reset_pin,
     })
 }
 
@@ -568,6 +609,34 @@ async fn wait_status(
 }
 
 #[cfg(windows)]
+fn console_trust_confirm() -> ycall_core::TrustConfirm {
+    use std::io::{BufRead, Write};
+    std::sync::Arc::new(|prompt: &ycall_core::TrustPrompt| {
+        println!();
+        println!("==== 首次连接 / 重新确认服务器指纹 ====");
+        println!("服务器 UUID: {}", prompt.server_id);
+        println!("证书 SPKI SHA-256 指纹: {}", prompt.fingerprint);
+        if !prompt.previous_fingerprints.is_empty() {
+            println!(
+                "此前保存的指纹: {}",
+                prompt.previous_fingerprints.join("、")
+            );
+        }
+        println!("请与服务器管理员显示的指纹逐字核对；确认后才会发送认证和密码。");
+        print!("信任并继续？输入 y 确认，其他任意输入取消: ");
+        std::io::stdout()
+            .flush()
+            .map_err(|error| error.to_string())?;
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?;
+        Ok(line.trim().eq_ignore_ascii_case("y") || line.trim().eq_ignore_ascii_case("yes"))
+    })
+}
+
+#[cfg(windows)]
 async fn run_async() -> Result<(), String> {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -595,6 +664,9 @@ async fn run_async() -> Result<(), String> {
     // The cloud launcher tees console output into a log file. Do not persist
     // the server's address (it may be a public IP); show only that it was given.
     println!("服务器: <已输入>");
+    if args.allow_insecure && args.server.starts_with("http://") {
+        println!("警告：已显式启用 --allow-insecure（仅允许回环明文；非回环会被拒绝）。");
+    }
     println!("频道: {}", args.channel);
     println!("昵称: {}", args.nickname);
     println!(
@@ -711,6 +783,18 @@ async fn run_async() -> Result<(), String> {
 
     std::fs::create_dir_all(&args.data_dir)
         .map_err(|error| format!("无法创建数据目录 {}：{error}", args.data_dir.display()))?;
+    if let Some(uuid) = args.reset_pin.as_deref() {
+        let report = ycall_core::tls::reset_pin(&args.data_dir, uuid)?;
+        println!(
+            "已显式重置 pin：UUID {uuid}（证书 pin：{}，来源 pin：{} 条）；下次连接将重新确认指纹。",
+            if report.cert_removed {
+                "已删除"
+            } else {
+                "无"
+            },
+            report.origins_removed
+        );
+    }
     let identity = Identity::load(&args.data_dir, platform())?;
     println!("身份 UID: {}", identity.uid);
 
@@ -720,7 +804,10 @@ async fn run_async() -> Result<(), String> {
         default_channel: args.channel.clone(),
         ..Bookmark::default()
     };
-    let options = bookmark_options(&bookmark, platform())?;
+    let mut options = bookmark_options(&bookmark, platform())?;
+    options.allow_insecure = args.allow_insecure;
+    options.trust_fingerprint = args.trust_fingerprint.clone();
+    options.trust_confirm = Some(console_trust_confirm());
     let connection = Arc::new(Connection::start_with_policy(
         args.data_dir.clone(),
         options,

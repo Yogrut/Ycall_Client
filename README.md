@@ -2,6 +2,16 @@
 
 Windows 桌面客户端，**Rust + GPUI**（`gpui-kit 0.9.1`）。界面与逻辑全部在 Rust 内，不依赖 Qt/QML、C++ 或 .NET。
 
+## TLS 客户端接入（2026-12-27）
+
+- 控制 WS 改用 `tokio-tungstenite 0.29` 的 `connect_async_tls_with_config` + `Connector::Rustls`；`rustls 0.23.46` + `ring`，只启用 TLS 1.3；移除 native-tls/SChannel 控制栈；`ycall-core` 的 Windows 依赖树无 native-tls/SChannel，`rustls` 与 `ring` 各一份。
+- 独立模块 `crates/ycall-core/src/tls.rs`（不依赖 axum/reqwest 类型）：自定义 `ServerCertVerifier` 只接受 `server-certs.json` 中的 SPKI SHA-256 pin，校验证书 SAN `urn:ycall:server:<uuid>` 与有效期；无系统根/无回退；TLS 1.3 握手签名委托 `rustls::crypto::verify_tls13_signature`；关闭会话恢复与 0-RTT（`Resumption::disabled()`、`enable_early_data=false`）。
+- **首次连接 TOFU**：TLS 握手并收到 Challenge 后、发送 Auth（含密码）之前显示服务器 UUID 与证书指纹并等待确认；确认并收到有效 Welcome 后才保存 `server-pins.json[origin]` 与 `server-certs.json[UUID]`。`--trust-fingerprint <43 位 base64url 指纹>` 可非交互预置（只匹配本次证书；错误即拒绝）；`--reset-pin <UUID>` 是唯一显式重置该 UUID 的 pin（同时移除 `server-certs` 条目和指向该 UUID 的 `server-pins` 条目）后重新 TOFU 的途径。
+- **指纹或 UUID 变化**：立即终止、提示旧/新指纹（与 UUID），不自动替换 pin、不重试、不弹确认。重连状态机把证书 pin 不匹配视为 terminal error。`server-pins.json`、`settings.json`、`identity.dpapi` 的格式与字节语义不变；首次成功连接只在 `server-pins.json` 新增该 HTTPS origin 条目，新文件仅 `server-certs.json`（UUID→SPKI 列表；≤64 KiB、≤100 UUID；临时文件 + fsync + 原子替换；损坏/超限 fail closed 并保留原文件）。
+- **地址**：书签/`--server` 接受 `host:port`（默认 https）、`https://`、`wss://`（规范化为 https）；`http/ws` 仅在显式 `--allow-insecure` 且回环时允许，非回环一律拒绝并警告；旧 `http://` 书签不自动升级、不复用旧 HTTP pin。日志/输出不打印服务器地址、PEM、token；只显示指纹；`call` 示例在控制台显示指纹并等待 `y` 确认。
+- 控制台联调入口：`cargo run -p ycall-voice --example call -- --server HOST:PORT --channel lobby --nickname alice`（可选 `--trust-fingerprint`、`--reset-pin`、`--allow-insecure`、`--no-fec` 等）。`cloud-call.ps1` 已同步：`host:port` 输入、默认 https、`-NoFec`/`-AllowInsecure`/`-TrustFingerprint`/`-ResetPin`，不再打印服务器地址或无默认端口。
+- 未做（按范围）：HTTP 文件客户端、独立文件端口、GPUI 首次信任界面、双 pin 轮换、Challenge 签名。`ycall-client` 的 GPUI 首次连接目前不会自动确认（无交互回调），需后续界面接入；控制台 `call`/测试使用同一 core 回调。
+
 ## 结构
 
 | 文件 | 职责 |
@@ -43,19 +53,20 @@ cargo run --release -- D:\path\to\data
 
 ## 语音传输集成测试
 
-`ycall-voice` 的集成测试（`transport` 和 `codec_loopback`）需要真实的 `feat/voice-v2` 服务端，默认 `#[ignore]`，不会随普通 `cargo test` 运行。两个测试都用测试用的直通 `KeyProtection`（不走 Windows DPAPI），Linux 也可以跑。
+`ycall-voice` 的 `transport`、`codec_loopback`、`call` 集成测试需要真实的 **`feat/tls-server`** 服务端（TLS 1.3 + 临时 DB），默认 `#[ignore]`，不会随普通 `cargo test` 运行。测试用测试用直通 `KeyProtection`（不走 Windows DPAPI）；首次连接由测试 harness 自动确认当前临时服务器证书（TOFU/指纹/重置的专门测试见 `ycall-core/tests/tls_trust.rs` 与 `tls_interop.rs`）。Linux 也可跑非 Windows 音频部分。
 
 ```powershell
-# 在 Ycall_Server 仓库（feat/voice-v2）构建
+# 在 Ycall_Server 仓库（feat/tls-server）构建
 cargo build -p ycall-server
 
 # 在本仓库
 $env:YCALL_SERVER_BIN = "D:\SYStemFiles\文档\Git repository\Ycall-repos\Ycall_Server\target\debug\ycall-server.exe"
 cargo test -p ycall-voice --test transport -- --ignored --nocapture
 cargo test -p ycall-voice --test codec_loopback -- --ignored --nocapture
+cargo test -p ycall-voice --test call -- --ignored --nocapture
 ```
 
-集成测试用临时数据库和随机端口启动服务端，两个客户端各自用临时身份登录、加入语音频道、完成 UDP 语音握手，然后检查 100 个合成帧的转发以及伪造/重放/超长包被拒后连接仍存活。
+`tls_interop.rs` 在 `YCALL_SERVER_BIN` 指向 `feat/tls-server` 二进制（或存在兄弟仓库 debug 构建）时运行真实联调；未构建时跳过并提示。所有联调用临时数据库/临时端口/合成身份，不连接真实服务器。集成测试用临时数据库和随机端口启动服务端，两个客户端各自用临时身份登录、加入语音频道、完成 UDP 语音握手，然后检查 100 个合成帧的转发以及伪造/重放/超长包被拒后连接仍存活；`call` 测试覆盖断线重连、takeover、媒体重建、抖动/FEC 等路径。
 
 `codec_loopback` 检查 Opus 编码 → 真实服务端转发 → 解码后的对齐 SNR（阈值 12.0 dB；实测 15.09 dB，留约 3 dB 余量）。
 

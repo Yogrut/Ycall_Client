@@ -1,4 +1,4 @@
-//! End-to-end VoiceCall test against the real `feat/voice-v2` server using
+//! End-to-end VoiceCall test against the real `feat/tls-server` server using
 //! the in-memory [`FakeAudio`] device — no sound card needed, so it runs on
 //! Linux too.
 //!
@@ -98,11 +98,11 @@ fn spawn_server(
     options: &ServerOptions,
 ) -> Child {
     let mut allowed = vec![
-        format!("http://127.0.0.1:{tcp_port}"),
-        "http://127.0.0.1:5173".to_owned(),
+        format!("https://127.0.0.1:{tcp_port}"),
+        "https://127.0.0.1:5173".to_owned(),
     ];
     allowed.extend(options.extra_origins.iter().cloned());
-    let mut origins = vec![format!("http://127.0.0.1:{tcp_port}")];
+    let mut origins = vec![format!("https://127.0.0.1:{tcp_port}")];
     origins.extend(options.extra_origins.iter().cloned());
     let mut command = ProcCommand::new(binary);
     command
@@ -141,7 +141,7 @@ fn start_server() -> Server {
 
 fn start_server_with(options: ServerOptions) -> Server {
     let binary: PathBuf = std::env::var("YCALL_SERVER_BIN")
-        .expect("YCALL_SERVER_BIN must point to a built feat/voice-v2 ycall-server executable")
+        .expect("YCALL_SERVER_BIN must point to a built feat/tls-server ycall-server executable")
         .into();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -419,11 +419,15 @@ async fn connect_client_policy(
     std::fs::create_dir_all(&directory).unwrap();
     let identity = Identity::load(&directory, &PLAIN_PROTECTION).unwrap();
     let bookmark = Bookmark {
-        address: format!("http://127.0.0.1:{port}"),
+        address: format!("https://127.0.0.1:{port}"),
         nickname: nickname.into(),
         ..Default::default()
     };
-    let options = bookmark_options(&bookmark, platform()).unwrap();
+    let mut options = bookmark_options(&bookmark, platform()).unwrap();
+    // Ignored voice/reconnect integration harness: first-use TOFU confirmation
+    // is exercised by the dedicated ycall-core TLS tests; here auto-confirm the
+    // real feat/tls-server certificate so reconnect/voice behavior can run.
+    options.trust_confirm = Some(Arc::new(|_| Ok(true)));
     let connection = Arc::new(
         Connection::start_with_policy(directory, options, &PLAIN_PROTECTION, policy).unwrap(),
     );
@@ -460,7 +464,7 @@ async fn wait_muted_quiet(session: &VoiceSession) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn voice_call_audio_mute_deafen_and_stop_over_real_server() {
     let server = start_server();
     let nanos = std::time::SystemTime::now()
@@ -915,7 +919,7 @@ async fn push_frame(fake: &FakeAudio, frame: [i16; FRAME_SAMPLES]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn vad_pre_roll_hangover_and_new_speech_segment_over_real_server() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();
@@ -1210,7 +1214,7 @@ async fn server_restart_reconnects_call_over_real_server() {
 async fn clean_control_drop_reconnects_call_over_real_server() {
     let relay_port = free_tcp_port();
     let server = start_server_with(ServerOptions {
-        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        extra_origins: vec![format!("https://127.0.0.1:{relay_port}")],
         ..ServerOptions::default()
     });
     let relay = start_control_relay(
@@ -1344,7 +1348,7 @@ async fn udp_only_outage_rebuilds_media_without_control_reconnect() {
 async fn reconnect_gives_up_after_short_budget() {
     let relay_port = free_tcp_port();
     let server = start_server_with(ServerOptions {
-        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        extra_origins: vec![format!("https://127.0.0.1:{relay_port}")],
         ..ServerOptions::default()
     });
     let relay = start_control_relay(
@@ -1403,7 +1407,7 @@ async fn reconnect_gives_up_after_short_budget() {
 async fn raw_connection_takeover_skips_initial_controls() {
     let relay_port = free_tcp_port();
     let server = start_server_with(ServerOptions {
-        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        extra_origins: vec![format!("https://127.0.0.1:{relay_port}")],
         ..ServerOptions::default()
     });
     let relay = start_freeze_relay(
@@ -1514,7 +1518,7 @@ async fn raw_connection_takeover_skips_initial_controls() {
 async fn reconnect_takeover_recovers_while_old_control_socket_remains_open() {
     let relay_port = free_tcp_port();
     let server = start_server_with(ServerOptions {
-        extra_origins: vec![format!("http://127.0.0.1:{relay_port}")],
+        extra_origins: vec![format!("https://127.0.0.1:{relay_port}")],
         ..ServerOptions::default()
     });
     let relay = start_freeze_relay(
@@ -1570,7 +1574,7 @@ async fn reconnect_takeover_recovers_while_old_control_socket_remains_open() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn dump_arrivals_records_trace_before_a_dropping_recv_queue_over_real_server() {
     let p = prepare_two_clients().await;
     let dir = std::env::temp_dir().join(format!(
@@ -1648,7 +1652,7 @@ async fn dump_arrivals_records_trace_before_a_dropping_recv_queue_over_real_serv
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn ptt_only_sends_while_pressed_with_release_hold_over_real_server() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();
@@ -1742,7 +1746,7 @@ async fn ptt_only_sends_while_pressed_with_release_hold_over_real_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn stream_errors_fail_the_call_with_reason_but_xrun_is_benign() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();
@@ -1825,7 +1829,7 @@ async fn stream_errors_fail_the_call_with_reason_but_xrun_is_benign() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn watchdog_fails_a_stalled_output_after_the_startup_grace() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();
@@ -1879,7 +1883,7 @@ async fn watchdog_fails_a_stalled_output_after_the_startup_grace() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn watchdog_fails_a_stalled_input_after_the_startup_grace() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();
@@ -1946,7 +1950,7 @@ fn wav_frame(samples: &[i16], frame: usize) -> &[i16] {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn dump_sent_and_mix_wavs_over_real_server() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();
@@ -2066,7 +2070,7 @@ async fn dump_sent_and_mix_wavs_over_real_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/voice-v2 server; uses FakeAudio (no sound card)"]
+#[ignore = "needs YCALL_SERVER_BIN pointing at a built feat/tls-server server; uses FakeAudio (no sound card)"]
 async fn rtt_probe_and_latency_estimate_over_real_server() {
     let p = prepare_two_clients().await;
     let fake = FakeAudio::new();
