@@ -410,6 +410,73 @@ async fn real_tofu_prompt_decline_confirm_reconnect_and_byte_preservation() {
 }
 
 #[tokio::test]
+async fn real_confirmation_longer_than_connect_and_server_auth_timeouts_still_succeeds() {
+    let Some(binary) = server_binary() else {
+        eprintln!(
+            "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
+        );
+        return;
+    };
+    let server_temp = TempDir::new("server-slow-confirm");
+    let mut server = Server::start_fresh(&binary, server_temp.path());
+    let expected = server.cert_info().unwrap();
+    let temp = TempDir::new("slow-confirm");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
+    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |p| {
+        prompt_tx.send(p.clone()).unwrap();
+        Ok(decision_rx.lock().unwrap().recv().unwrap())
+    }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt.server_id, expected.server_id);
+    assert_eq!(prompt.fingerprint, expected.fingerprint);
+    assert!(!tls::cert_pins_path(&dir).exists());
+    assert!(!dir.join("server-pins.json").exists());
+
+    // Keep the human prompt open beyond the client's connect timeout (10 s),
+    // handshake timeout (12 s), and the real server's 15 s Challenge -> Auth +
+    // admission budget. The probe socket is already closed, so only the
+    // independent confirmation window is running.
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    assert!(!tls::cert_pins_path(&dir).exists());
+    assert!(!dir.join("server-pins.json").exists());
+
+    decision_tx.send(true).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(status.server_id, expected.server_id);
+    assert_eq!(
+        tls::load_cert_pins(&dir)
+            .unwrap()
+            .get(&expected.server_id)
+            .unwrap(),
+        &vec![expected.fingerprint.clone()]
+    );
+    let origins: BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.join("server-pins.json")).unwrap()).unwrap();
+    assert_eq!(
+        origins
+            .get(&format!("https://127.0.0.1:{}", server.tls_port))
+            .map(String::as_str),
+        Some(expected.server_id.as_str())
+    );
+    drop(connection);
+    server.stop();
+}
+
+#[tokio::test]
 async fn real_trust_fingerprint_correct_wrong_and_malformed() {
     let Some(binary) = server_binary() else {
         eprintln!(

@@ -415,6 +415,7 @@ fn parse_args() -> Result<Args, String> {
                     "用法: call --server HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
                      \x20      [--data-dir DIR] [--seconds N]\n\
                      \x20      [--trust-fingerprint <43 位 SPKI SHA-256 指纹>] [--reset-pin <服务器 UUID>]\n\
+                     \x20      首次连接在控制台确认指纹（独立超时 120 秒，超时视为取消）；确认前不会登录\n\
                      \x20      [--allow-insecure（仅回环明文，默认拒绝）]\n\
                      \x20      [--list-devices] [--input-device NAME] [--output-device NAME]\n\
                      \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]\n\
@@ -586,10 +587,10 @@ fn parse_args() -> Result<Args, String> {
 async fn wait_status(
     connection: &ycall_core::Connection,
     what: &str,
-    timeout: std::time::Duration,
+    timeout: Option<std::time::Duration>,
     predicate: impl Fn(&ycall_core::Status) -> bool,
 ) -> Result<ycall_core::Status, String> {
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
     let mut last_message = String::new();
     loop {
         if let Some(status) = connection.status_since(0) {
@@ -601,7 +602,7 @@ async fn wait_status(
                 return Ok(status);
             }
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return Err(format!("{what} 超时：{last_message}"));
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -622,7 +623,12 @@ fn console_trust_confirm() -> ycall_core::TrustConfirm {
                 prompt.previous_fingerprints.join("、")
             );
         }
-        println!("请与服务器管理员显示的指纹逐字核对；确认后才会发送认证和密码。");
+        println!("请与服务器管理员显示的指纹逐字核对。");
+        println!("原生客户端无密码，本步只需输入 y 确认；确认前不会登录，也不会发送登录信息。");
+        println!(
+            "确认后才会重新建立连接并登录。等待确认最长 {} 秒，超时视为取消。",
+            ycall_core::DEFAULT_TRUST_CONFIRM_TIMEOUT.as_secs()
+        );
         print!("信任并继续？输入 y 确认，其他任意输入取消: ");
         std::io::stdout()
             .flush()
@@ -818,7 +824,9 @@ async fn run_async() -> Result<(), String> {
     let welcome = wait_status(
         &connection,
         "连接服务器",
-        Duration::from_secs(15),
+        // Core owns the connect/handshake budgets and the separate 120 s
+        // confirmation window. An outer 15 s wait would cut that window short.
+        None,
         |status: &Status| status.phase == "connected" && status.snapshot.is_some(),
     )
     .await?;
@@ -857,7 +865,7 @@ async fn run_async() -> Result<(), String> {
         wait_status(
             &connection,
             "加入语音频道",
-            Duration::from_secs(15),
+            Some(Duration::from_secs(15)),
             |status: &Status| status.channel_id() == target.id,
         )
         .await?;

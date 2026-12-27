@@ -460,6 +460,7 @@ struct CaptureServer {
     addr: std::net::SocketAddr,
     records: Arc<Mutex<Vec<serde_json::Value>>>,
     resumed: Arc<Mutex<Vec<bool>>>,
+    connections: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for CaptureServer {
@@ -484,20 +485,38 @@ async fn capture_server(
     challenge_server: String,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> CaptureServer {
+    capture_server_sequence(vec![cert], challenge_server, versions).await
+}
+
+/// Serve the first accepted connection with `certs[0]` and later connections
+/// with the last certificate. This lets a test prove that the formal handshake
+/// after TOFU confirmation is pinned to the just-confirmed certificate.
+async fn capture_server_sequence(
+    certs: Vec<CertMaterial>,
+    challenge_server: String,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> CaptureServer {
+    assert!(!certs.is_empty());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = TlsAcceptor::from(server_config(&cert, versions));
+    let acceptors: Vec<TlsAcceptor> = certs
+        .iter()
+        .map(|cert| TlsAcceptor::from(server_config(cert, versions)))
+        .collect();
     let records = Arc::new(Mutex::new(Vec::new()));
     let resumed = Arc::new(Mutex::new(Vec::new()));
+    let connections = Arc::new(AtomicUsize::new(0));
     let task_records = records.clone();
     let task_resumed = resumed.clone();
+    let task_connections = connections.clone();
     let task = tokio::spawn(async move {
         use futures_util::{SinkExt, StreamExt};
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
-            let acceptor = acceptor.clone();
+            let index = task_connections.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptors[index.min(acceptors.len() - 1)].clone();
             let records = task_records.clone();
             let resumed = task_resumed.clone();
             let challenge_server = challenge_server.clone();
@@ -558,6 +577,7 @@ async fn capture_server(
         addr,
         records,
         resumed,
+        connections,
         task,
     }
 }
@@ -620,6 +640,11 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
     assert_eq!(prompt.server_id, uuid);
     assert_eq!(prompt.fingerprint, cert.fingerprint);
     assert!(prompt.previous_fingerprints.is_empty());
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        1,
+        "the fingerprint probe must be the only connection while the prompt is open"
+    );
     assert!(
         server.auth_messages().is_empty(),
         "Auth sent before confirmation"
@@ -633,6 +658,11 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
     .await;
     assert!(status.message.contains("未确认"), "{}", status.message);
     assert!(server.auth_messages().is_empty(), "Auth sent after decline");
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        1,
+        "declining must not open the formal connection"
+    );
 
     // Confirm: Auth may be sent only after the callback returns true.
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
@@ -655,6 +685,7 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
         server.auth_messages().is_empty(),
         "Auth sent before confirmation"
     );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
     decision_tx.send(true).unwrap();
     let status = wait_until(&connection, Duration::from_secs(5), |s| {
         s.phase == "disconnected"
@@ -666,6 +697,7 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
         status.message
     );
     let auths = server.auth_messages();
+    assert_eq!(server.connections.load(Ordering::SeqCst), 3);
     assert_eq!(
         auths.len(),
         1,
@@ -674,6 +706,137 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
     assert_eq!(auths[0]["type"], "auth");
     assert_eq!(auths[0]["audience"], format!("https://{}", server.addr));
     assert!(!server.resumed.lock().unwrap()[0]);
+}
+
+#[tokio::test]
+async fn confirmation_timeout_declines_without_auth_or_pins_and_ignores_late_acceptance() {
+    let uuid = server_id(2);
+    let cert = cert_for(2);
+    let server = capture_server(cert.clone(), uuid.clone(), &[&rustls::version::TLS13]).await;
+    let temp = TempDir::new("confirm-timeout");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
+    let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
+        .unwrap()
+        .with_trust_confirm_timeout(Duration::from_millis(250))
+        .with_trust_confirm(Arc::new(move |prompt| {
+            prompt_tx.send(prompt.clone()).unwrap();
+            Ok(decision_rx.lock().unwrap().recv().unwrap())
+        }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, ReconnectPolicy::default())
+            .unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt.server_id, uuid);
+    assert_eq!(prompt.fingerprint, cert.fingerprint);
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        1,
+        "the probe is closed before the user prompt"
+    );
+
+    let status = wait_until(&connection, Duration::from_secs(5), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert!(
+        status.message.contains("等待确认服务器证书指纹超时"),
+        "{}",
+        status.message
+    );
+    assert!(status.message.contains("未登录"), "{}", status.message);
+    assert!(
+        status.message.contains("未发送登录信息"),
+        "{}",
+        status.message
+    );
+    assert!(status.message.contains("未保存 pin"), "{}", status.message);
+    assert!(status.message.contains("请重新运行"), "{}", status.message);
+    assert!(server.auth_messages().is_empty(), "Auth sent after timeout");
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        1,
+        "a timed-out confirmation must not open a formal connection"
+    );
+    assert!(!tls::cert_pins_path(&dir).exists());
+    assert!(!dir.join("server-pins.json").exists());
+
+    // The callback is still blocked on stdin-like input. A late "yes" after
+    // the deadline must be ignored: no Auth and no pin writes can follow.
+    let _ = decision_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(server.auth_messages().is_empty());
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    assert!(!tls::cert_pins_path(&dir).exists());
+    assert!(!dir.join("server-pins.json").exists());
+}
+
+#[tokio::test]
+async fn formal_handshake_after_confirmation_is_pinned_to_the_confirmed_certificate() {
+    let uuid = server_id(3);
+    let confirmed = cert_material(&format!("urn:ycall:server:{uuid}"), false);
+    let replacement = cert_material(&format!("urn:ycall:server:{uuid}"), false);
+    assert_ne!(confirmed.fingerprint, replacement.fingerprint);
+    let server = capture_server_sequence(
+        vec![confirmed.clone(), replacement.clone()],
+        uuid.clone(),
+        &[&rustls::version::TLS13],
+    )
+    .await;
+    let temp = TempDir::new("confirm-pin");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
+        .unwrap()
+        .with_trust_confirm(Arc::new(move |prompt| {
+            prompt_tx.send(prompt.clone()).unwrap();
+            Ok(true)
+        }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, ReconnectPolicy::default())
+            .unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt.server_id, uuid);
+    assert_eq!(prompt.fingerprint, confirmed.fingerprint);
+
+    let status = wait_until(&connection, Duration::from_secs(5), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert!(
+        status.message.contains("服务器证书指纹已改变"),
+        "{}",
+        status.message
+    );
+    assert!(
+        status.message.contains(&confirmed.fingerprint),
+        "{}",
+        status.message
+    );
+    assert!(
+        status.message.contains(&replacement.fingerprint),
+        "{}",
+        status.message
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    assert!(
+        server.auth_messages().is_empty(),
+        "Auth must not be sent to a certificate that differs from the confirmed pin"
+    );
+    assert!(!tls::cert_pins_path(&dir).exists());
+    assert!(!dir.join("server-pins.json").exists());
 }
 
 #[tokio::test]

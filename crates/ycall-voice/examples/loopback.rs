@@ -287,9 +287,10 @@ fn mix_downlink(
 async fn wait_status(
     connection: &Connection,
     what: &str,
+    timeout: Option<Duration>,
     predicate: impl Fn(&Status) -> bool,
 ) -> Result<Status, String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut last = String::new();
     loop {
         if let Some(status) = connection.status_since(0) {
@@ -301,7 +302,7 @@ async fn wait_status(
                 return Ok(status);
             }
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(format!("等待超时：{what}（{last}）"));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -321,7 +322,12 @@ fn console_trust_confirm() -> ycall_core::TrustConfirm {
                 prompt.previous_fingerprints.join("、")
             );
         }
-        println!("请与服务器管理员显示的指纹逐字核对；确认后才会发送认证和密码。");
+        println!("请与服务器管理员显示的指纹逐字核对。");
+        println!("原生客户端无密码，本步只需输入 y 确认；确认前不会登录，也不会发送登录信息。");
+        println!(
+            "确认后才会重新建立连接并登录。等待确认最长 {} 秒，超时视为取消。",
+            ycall_core::DEFAULT_TRUST_CONFIRM_TIMEOUT.as_secs()
+        );
         print!("信任并继续？输入 y 确认，其他任意输入取消: ");
         std::io::stdout()
             .flush()
@@ -354,7 +360,7 @@ async fn connect_client(
     options.trust_fingerprint = trust_fingerprint.map(str::to_owned);
     options.trust_confirm = Some(console_trust_confirm());
     let connection = Connection::start_with(directory, options, &PLAIN_PROTECTION)?;
-    wait_status(&connection, "登录", |status| {
+    wait_status(&connection, "登录", None, |status| {
         status.phase == "connected" && status.snapshot.is_some()
     })
     .await?;
@@ -362,7 +368,13 @@ async fn connect_client(
 }
 
 async fn join_voice_channel(connection: &Connection) -> Result<String, String> {
-    let welcome = wait_status(connection, "连接", |status| status.snapshot.is_some()).await?;
+    let welcome = wait_status(
+        connection,
+        "连接",
+        Some(Duration::from_secs(15)),
+        |status| status.snapshot.is_some(),
+    )
+    .await?;
     let channel = welcome
         .snapshot
         .as_ref()
@@ -379,9 +391,12 @@ async fn join_voice_channel(connection: &Connection) -> Result<String, String> {
             password: String::new(),
         })?;
     }
-    wait_status(connection, "加入语音频道", |status| {
-        status.channel_id() == channel
-    })
+    wait_status(
+        connection,
+        "加入语音频道",
+        Some(Duration::from_secs(15)),
+        |status| status.channel_id() == channel,
+    )
     .await?;
     Ok(channel)
 }
@@ -466,31 +481,46 @@ async fn main() -> Result<(), String> {
     connection_b.send(CoreCommand::Voice {
         request: "loopback-b".into(),
     })?;
-    let endpoint_a = wait_status(&connection_a, "语音端点 A", |status| {
-        status.voice_endpoint.is_some()
-    })
+    let endpoint_a = wait_status(
+        &connection_a,
+        "语音端点 A",
+        Some(Duration::from_secs(15)),
+        |status| status.voice_endpoint.is_some(),
+    )
     .await?
     .voice_endpoint
     .expect("checked above");
-    let endpoint_b = wait_status(&connection_b, "语音端点 B", |status| {
-        status.voice_endpoint.is_some()
-    })
+    let endpoint_b = wait_status(
+        &connection_b,
+        "语音端点 B",
+        Some(Duration::from_secs(15)),
+        |status| status.voice_endpoint.is_some(),
+    )
     .await?
     .voice_endpoint
     .expect("checked above");
-    let server_id_a = wait_status(&connection_a, "服务器 ID", |status| {
-        !status.server_id.is_empty()
-    })
+    let server_id_a = wait_status(
+        &connection_a,
+        "服务器 ID",
+        Some(Duration::from_secs(15)),
+        |status| !status.server_id.is_empty(),
+    )
     .await?
     .server_id;
-    let server_id_b = wait_status(&connection_b, "服务器 ID", |status| {
-        !status.server_id.is_empty()
-    })
+    let server_id_b = wait_status(
+        &connection_b,
+        "服务器 ID",
+        Some(Duration::from_secs(15)),
+        |status| !status.server_id.is_empty(),
+    )
     .await?
     .server_id;
-    let members_b = wait_status(&connection_b, "成员列表", |status| {
-        status.snapshot.is_some()
-    })
+    let members_b = wait_status(
+        &connection_b,
+        "成员列表",
+        Some(Duration::from_secs(15)),
+        |status| status.snapshot.is_some(),
+    )
     .await?;
 
     let session_a = VoiceSession::connect(&endpoint_a, &identity_a, &server_id_a).await?;

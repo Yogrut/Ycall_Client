@@ -46,6 +46,9 @@ pub struct Options {
     /// Interactive first-use confirmation callback (`--trust-fingerprint` is
     /// the non-interactive alternative). Without either, first use fails.
     pub trust_confirm: Option<TrustConfirm>,
+    /// Independent wait budget for `trust_confirm` (default 120 s). Expiry is
+    /// treated as a decline; it is never charged to connect/handshake budgets.
+    pub trust_confirm_timeout: Duration,
 }
 impl Options {
     pub fn with_allow_insecure(mut self, allow: bool) -> Self {
@@ -65,6 +68,11 @@ impl Options {
 
     pub fn with_trust_confirm(mut self, confirm: TrustConfirm) -> Self {
         self.trust_confirm = Some(confirm);
+        self
+    }
+
+    pub fn with_trust_confirm_timeout(mut self, timeout: Duration) -> Self {
+        self.trust_confirm_timeout = timeout;
         self
     }
 }
@@ -300,6 +308,49 @@ async fn receive(socket: &mut Socket) -> Result<Value, String> {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 
+fn describe_wait(wait: Duration) -> String {
+    if wait.as_secs() > 0 && wait.subsec_nanos() == 0 {
+        format!("{} 秒", wait.as_secs())
+    } else if wait.as_secs() == 0 {
+        format!("{} 毫秒", wait.as_millis())
+    } else {
+        format!("{:.2} 秒", wait.as_secs_f64())
+    }
+}
+
+/// Ask for first-use confirmation with its own deadline. The callback may block
+/// (console stdin), so it runs on a dedicated thread while the async worker
+/// keeps observing cancellation and the independent timeout. Expiry is a
+/// decline; the late callback result is ignored and can never trigger Auth.
+async fn confirm_trust(
+    confirm: &TrustConfirm,
+    prompt: TrustPrompt,
+    wait: Duration,
+) -> Result<bool, RunError> {
+    let confirm = confirm.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("ycall-trust-confirm".into())
+        .spawn(move || {
+            let _ = sender.send(confirm(&prompt));
+        })
+        .map_err(|error| RunError::terminal(format!("无法启动服务器证书指纹确认：{error}")))?;
+    match timeout(wait, receiver).await {
+        Ok(Ok(Ok(true))) => Ok(true),
+        Ok(Ok(Ok(false))) => Ok(false),
+        Ok(Ok(Err(error))) => Err(RunError::terminal(format!(
+            "确认服务器证书指纹失败：{error}"
+        ))),
+        Ok(Err(_)) => Err(RunError::terminal(
+            "确认服务器证书指纹失败：确认输入意外结束",
+        )),
+        Err(_) => Err(RunError::terminal(format!(
+            "等待确认服务器证书指纹超时（{}）；已取消连接，未登录、未发送登录信息，也未保存 pin；请重新运行以重新发起",
+            describe_wait(wait)
+        ))),
+    }
+}
+
 /// A classified control-attempt failure.
 struct RunError {
     message: String,
@@ -476,183 +527,223 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
     let connect_timeout = ctx.budget.map_or(CONNECT_TIMEOUT, |budget| {
         budget.clamp(CONNECT_TIMEOUT / 100, CONNECT_TIMEOUT)
     });
-    let observation = if insecure {
-        None
-    } else {
-        Some(Arc::new(Mutex::new(TlsObservation::default())))
-    };
-    let (cert_pins, expected_uuid, connector) = if insecure {
-        (BTreeMap::new(), None, Some(Connector::Plain))
-    } else {
-        let cert_pins = tls::load_cert_pins(directory).map_err(RunError::terminal)?;
-        let origin_pins = crate::pins::load(directory).map_err(RunError::terminal)?;
-        let expected_uuid = origin_pins.get(address).cloned();
-        let observation = observation.clone().expect("TLS observation created");
-        let config = tls::client_config(cert_pins.clone(), expected_uuid.as_deref(), observation)
-            .map_err(RunError::terminal)?;
-        (cert_pins, expected_uuid, Some(Connector::Rustls(config)))
-    };
-    let connect_result = timeout(
-        connect_timeout,
-        connect_async_tls_with_config(endpoint, Some(config), true, connector),
-    )
-    .await
-    .map_err(|_| RunError::timeout("连接超时", "连接服务器超时"))?;
-    let (mut socket, _) = match connect_result {
-        Ok(value) => value,
-        Err(error) => {
-            if let Some(observation) = &observation {
-                let observation = observation
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(failure) = &observation.failure {
-                    return Err(RunError::terminal(failure.message()));
-                }
-            }
-            return Err(RunError::transport(format!(
-                "无法连接，请检查地址、HTTPS 协议及服务器证书：{error}"
-            )));
-        }
-    };
-
     let handshake_timeout = ctx.budget.map_or(HANDSHAKE_TIMEOUT, |budget| {
         budget.clamp(HANDSHAKE_TIMEOUT / 100, HANDSHAKE_TIMEOUT)
     });
-    let challenge = timeout(handshake_timeout, receive(&mut socket))
-        .await
-        .map_err(|_| RunError::timeout("身份验证超时", "身份验证超时"))??;
-    let server = challenge["server"]
-        .as_str()
-        .filter(|server| !server.is_empty() && server.len() <= 64)
-        .ok_or_else(|| RunError::terminal("服务器身份无效"))?
-        .to_owned();
-    let nonce = challenge["nonce"]
-        .as_str()
-        .ok_or_else(|| RunError::terminal("服务器挑战无效"))?
-        .to_owned();
-    if challenge["type"] != "challenge"
-        || challenge["version"] != 1
-        || STANDARD
-            .decode(&nonce)
-            .map_or(true, |bytes| bytes.len() != 32)
-    {
-        return Err(RunError::terminal("服务器协议不兼容"));
-    }
-    let password_required = challenge["password_required"]
-        .as_bool()
-        .ok_or_else(|| RunError::terminal("服务器密码状态无效"))?;
-    let channel_password_required = challenge["channel_password_required"]
-        .as_bool()
-        .ok_or_else(|| RunError::terminal("频道密码状态无效"))?;
-    edit(state, |status| {
-        status.password_required = password_required;
-        status.channel_password_required = channel_password_required;
-    });
-    if (password_required && options.password.is_empty())
-        || (channel_password_required && options.channel_password.is_empty())
-    {
-        return Err(RunError::terminal("请输入连接密码"));
-    }
-    let reconnect_supported = challenge["reconnect"].as_bool() == Some(true);
-    let send_reconnect = reconnecting && reconnect_supported;
-
-    let mut tls_cert: Option<tls::CertInfo> = None;
-    if insecure {
-        crate::pins::pin(directory, address, &server, false).map_err(RunError::terminal)?;
-    } else {
-        let observation = observation.as_ref().expect("TLS observation created");
-        let cert = observation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .cert
-            .clone()
-            .ok_or_else(|| RunError::terminal("TLS 服务器证书信息缺失"))?;
-        if cert.server_id != server {
-            let old = expected_uuid
-                .as_ref()
-                .and_then(|expected| cert_pins.get(expected))
-                .or_else(|| cert_pins.get(&server))
-                .cloned()
-                .unwrap_or_default();
-            return Err(RunError::terminal(format!(
-                "服务器证书 SAN UUID 与 Challenge 不一致：证书 {}（新指纹：{}）/ 挑战 {}；旧指纹：{}；已拒绝连接，未自动替换 pin。",
-                cert.server_id,
-                cert.fingerprint,
-                server,
-                if old.is_empty() {
-                    "无已保存指纹".to_owned()
+    // Interactive first use is deliberately two-phase. The probe connection
+    // only obtains the Challenge + certificate identity and is closed before
+    // the user is prompted; a confirmed fingerprint is then pinned, in memory
+    // only, for the formal connection. This keeps the server's short pre-Auth
+    // wait from expiring while a human reads the fingerprint, and the formal
+    // handshake cannot be swapped to a different certificate.
+    let mut confirmed_trust: Option<(String, String)> = None;
+    let (mut socket, server, nonce, reconnect_supported, tls_cert) = loop {
+        let observation = if insecure {
+            None
+        } else {
+            Some(Arc::new(Mutex::new(TlsObservation::default())))
+        };
+        let (cert_pins, expected_uuid, connector) = if insecure {
+            (BTreeMap::new(), None, Some(Connector::Plain))
+        } else {
+            let observation = observation.clone().expect("TLS observation created");
+            let (cert_pins, expected_uuid) =
+                if let Some((server_id, fingerprint)) = &confirmed_trust {
+                    (
+                        BTreeMap::from([(server_id.clone(), vec![fingerprint.clone()])]),
+                        Some(server_id.clone()),
+                    )
                 } else {
-                    old.join("、")
-                }
-            )));
-        }
-        if let Some(expected) = &expected_uuid
-            && expected != &server
-        {
-            let old = cert_pins.get(expected).cloned().unwrap_or_default();
-            return Err(RunError::terminal(
-                TlsFailure::ServerIdChanged {
-                    old_server_id: expected.clone(),
-                    old,
-                    new_server_id: server.clone(),
-                    new: cert.fingerprint.clone(),
-                }
-                .message(),
-            ));
-        }
-        let stored_fps = cert_pins.get(&server).cloned().unwrap_or_default();
-        let needs_confirmation = expected_uuid.is_none() || stored_fps.is_empty();
-        let preset = options.trust_fingerprint.as_deref();
-        let mut preset_ok = false;
-        if let Some(preset) = preset {
-            if preset != cert.fingerprint {
-                return Err(RunError::terminal(format!(
-                    "--trust-fingerprint 不匹配：期望 {preset}，服务器 {server} 的证书指纹为 {}；已拒绝连接，未发送认证",
-                    cert.fingerprint
-                )));
-            }
-            preset_ok = true;
-        }
-        if needs_confirmation {
-            if reconnecting {
-                return Err(RunError::terminal(format!(
-                    "重连时服务器证书指纹尚未确认（{}，{server}）；已终止，不自动重试，也不弹确认",
-                    cert.fingerprint
-                )));
-            }
-            if !preset_ok {
-                let prompt = TrustPrompt {
-                    server_id: server.clone(),
-                    fingerprint: cert.fingerprint.clone(),
-                    previous_fingerprints: stored_fps.clone(),
+                    let cert_pins = tls::load_cert_pins(directory).map_err(RunError::terminal)?;
+                    let origin_pins = crate::pins::load(directory).map_err(RunError::terminal)?;
+                    (cert_pins, origin_pins.get(address).cloned())
                 };
-                match &options.trust_confirm {
-                    Some(confirm) => {
-                        edit(state, |status| {
-                            status.message =
-                                format!("等待确认服务器证书指纹：{}", cert.fingerprint);
-                        });
-                        let accepted = confirm(&prompt).map_err(|error| {
-                            RunError::terminal(format!("确认服务器证书指纹失败：{error}"))
-                        })?;
-                        if !accepted {
+            let config =
+                tls::client_config(cert_pins.clone(), expected_uuid.as_deref(), observation)
+                    .map_err(RunError::terminal)?;
+            (cert_pins, expected_uuid, Some(Connector::Rustls(config)))
+        };
+        let connect_result = timeout(
+            connect_timeout,
+            connect_async_tls_with_config(endpoint.clone(), Some(config), true, connector),
+        )
+        .await
+        .map_err(|_| RunError::timeout("连接超时", "连接服务器超时"))?;
+        let (mut socket, _) = match connect_result {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(observation) = &observation {
+                    let observation = observation
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(failure) = &observation.failure {
+                        return Err(RunError::terminal(failure.message()));
+                    }
+                }
+                return Err(RunError::transport(format!(
+                    "无法连接，请检查地址、HTTPS 协议及服务器证书：{error}"
+                )));
+            }
+        };
+
+        let challenge = timeout(handshake_timeout, receive(&mut socket))
+            .await
+            .map_err(|_| RunError::timeout("身份验证超时", "身份验证超时"))??;
+        let server = challenge["server"]
+            .as_str()
+            .filter(|server| !server.is_empty() && server.len() <= 64)
+            .ok_or_else(|| RunError::terminal("服务器身份无效"))?
+            .to_owned();
+        let nonce = challenge["nonce"]
+            .as_str()
+            .ok_or_else(|| RunError::terminal("服务器挑战无效"))?
+            .to_owned();
+        if challenge["type"] != "challenge"
+            || challenge["version"] != 1
+            || STANDARD
+                .decode(&nonce)
+                .map_or(true, |bytes| bytes.len() != 32)
+        {
+            return Err(RunError::terminal("服务器协议不兼容"));
+        }
+        let password_required = challenge["password_required"]
+            .as_bool()
+            .ok_or_else(|| RunError::terminal("服务器密码状态无效"))?;
+        let channel_password_required = challenge["channel_password_required"]
+            .as_bool()
+            .ok_or_else(|| RunError::terminal("频道密码状态无效"))?;
+        edit(state, |status| {
+            status.password_required = password_required;
+            status.channel_password_required = channel_password_required;
+        });
+        if (password_required && options.password.is_empty())
+            || (channel_password_required && options.channel_password.is_empty())
+        {
+            return Err(RunError::terminal("请输入连接密码"));
+        }
+        let reconnect_supported = challenge["reconnect"].as_bool() == Some(true);
+
+        let mut tls_cert: Option<tls::CertInfo> = None;
+        if insecure {
+            crate::pins::pin(directory, address, &server, false).map_err(RunError::terminal)?;
+        } else {
+            let observation = observation.as_ref().expect("TLS observation created");
+            let cert = observation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .cert
+                .clone()
+                .ok_or_else(|| RunError::terminal("TLS 服务器证书信息缺失"))?;
+            if cert.server_id != server {
+                let old = expected_uuid
+                    .as_ref()
+                    .and_then(|expected| cert_pins.get(expected))
+                    .or_else(|| cert_pins.get(&server))
+                    .cloned()
+                    .unwrap_or_default();
+                return Err(RunError::terminal(format!(
+                    "服务器证书 SAN UUID 与 Challenge 不一致：证书 {}（新指纹：{}）/ 挑战 {}；旧指纹：{}；已拒绝连接，未自动替换 pin。",
+                    cert.server_id,
+                    cert.fingerprint,
+                    server,
+                    if old.is_empty() {
+                        "无已保存指纹".to_owned()
+                    } else {
+                        old.join("、")
+                    }
+                )));
+            }
+            if let Some(expected) = &expected_uuid
+                && expected != &server
+            {
+                let old = cert_pins.get(expected).cloned().unwrap_or_default();
+                return Err(RunError::terminal(
+                    TlsFailure::ServerIdChanged {
+                        old_server_id: expected.clone(),
+                        old,
+                        new_server_id: server.clone(),
+                        new: cert.fingerprint.clone(),
+                    }
+                    .message(),
+                ));
+            }
+            let trusted_by_confirmation = confirmed_trust.is_some();
+            let stored_fps = cert_pins.get(&server).cloned().unwrap_or_default();
+            let needs_confirmation =
+                !trusted_by_confirmation && (expected_uuid.is_none() || stored_fps.is_empty());
+            let preset = if trusted_by_confirmation {
+                None
+            } else {
+                options.trust_fingerprint.as_deref()
+            };
+            let mut preset_ok = false;
+            if let Some(preset) = preset {
+                if preset != cert.fingerprint {
+                    return Err(RunError::terminal(format!(
+                        "--trust-fingerprint 不匹配：期望 {preset}，服务器 {server} 的证书指纹为 {}；已拒绝连接，未发送认证",
+                        cert.fingerprint
+                    )));
+                }
+                preset_ok = true;
+            }
+            if needs_confirmation {
+                if reconnecting {
+                    return Err(RunError::terminal(format!(
+                        "重连时服务器证书指纹尚未确认（{}，{server}）；已终止，不自动重试，也不弹确认",
+                        cert.fingerprint
+                    )));
+                }
+                if !preset_ok {
+                    let prompt = TrustPrompt {
+                        server_id: server.clone(),
+                        fingerprint: cert.fingerprint.clone(),
+                        previous_fingerprints: stored_fps.clone(),
+                    };
+                    match &options.trust_confirm {
+                        Some(confirm) => {
+                            // Close the probe before waiting. The server could
+                            // otherwise close this still-unauthenticated socket
+                            // after its pre-Auth read timeout, and keeping a
+                            // half-open connection through a 120 s human wait
+                            // serves no purpose.
+                            let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
+                            drop(socket);
+                            edit(state, |status| {
+                                status.message = format!(
+                                    "等待确认服务器证书指纹：{}（确认前不会登录，等待不计入连接超时）",
+                                    cert.fingerprint
+                                );
+                            });
+                            let accepted =
+                                confirm_trust(confirm, prompt, options.trust_confirm_timeout)
+                                    .await?;
+                            if !accepted {
+                                return Err(RunError::terminal(format!(
+                                    "未确认服务器证书指纹（{}），已取消连接；未登录、未发送登录信息，也未保存 pin",
+                                    cert.fingerprint
+                                )));
+                            }
+                            confirmed_trust = Some((server.clone(), cert.fingerprint.clone()));
+                            edit(state, |status| {
+                                status.message =
+                                    "已确认服务器证书指纹，正在建立正式连接并登录".into();
+                            });
+                            continue;
+                        }
+                        None => {
                             return Err(RunError::terminal(format!(
-                                "未确认服务器证书指纹（{}），已取消连接；未发送认证",
+                                "首次连接需要确认服务器证书指纹：{}（服务器 {server}）；请交互确认，或使用 --trust-fingerprint 预置；未登录、未发送登录信息",
                                 cert.fingerprint
                             )));
                         }
                     }
-                    None => {
-                        return Err(RunError::terminal(format!(
-                            "首次连接需要确认服务器证书指纹：{}（服务器 {server}）；请交互确认，或使用 --trust-fingerprint 预置；未发送认证",
-                            cert.fingerprint
-                        )));
-                    }
                 }
             }
+            tls_cert = Some(cert);
         }
-        tls_cert = Some(cert);
-    }
+        break (socket, server, nonce, reconnect_supported, tls_cert);
+    };
+    let send_reconnect = reconnecting && reconnect_supported;
 
     let mut auth = json!({
         "type": "auth",
@@ -1424,6 +1515,7 @@ mod tests {
             trust_fingerprint: None,
             reset_pin: None,
             trust_confirm: None,
+            trust_confirm_timeout: tls::DEFAULT_TRUST_CONFIRM_TIMEOUT,
         };
         let snapshot = parse_snapshot(&valid_snapshot(), &uid()).unwrap();
         update_resume(&mut resume, &options, &snapshot, &uid());

@@ -23,4 +23,4 @@ pub use reconnect::{ReconnectPolicy, ReconnectStatus};
 pub use settings::{
     Bookmark, bookmark_id, bookmark_options, credentials, load_bookmarks, save_bookmark,
 };
-pub use tls::{TrustConfirm, TrustPrompt};
+pub use tls::{DEFAULT_TRUST_CONFIRM_TIMEOUT, TrustConfirm, TrustPrompt};

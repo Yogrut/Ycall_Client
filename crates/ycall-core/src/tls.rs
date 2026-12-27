@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use uuid::Uuid;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
@@ -35,6 +36,9 @@ pub const SPKI_SHA256_LEN: usize = 43;
 pub const MAX_CERT_PINS_BYTES: usize = 65_536;
 pub const MAX_CERT_PINS_SERVERS: usize = 100;
 pub const SERVER_SAN_URI_PREFIX: &str = "urn:ycall:server:";
+/// How long an interactive first-use / re-confirmation prompt may wait. This
+/// window is independent of the control connect and handshake timeouts.
+pub const DEFAULT_TRUST_CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 const CERT_PINS_FILE: &str = "server-certs.json";
 
 pub type CertPins = BTreeMap<String, Vec<String>>;
@@ -58,7 +62,9 @@ pub struct TrustPrompt {
 
 /// A user-facing confirmation callback. It must display at least the
 /// fingerprint and return `Ok(true)` only for explicit acceptance. Returning
-/// `Ok(false)` cancels before Auth is sent.
+/// `Ok(false)` cancels before Auth is sent. The confirmation window is bounded
+/// independently by `Options::trust_confirm_timeout`; expiry counts as a
+/// decline. A blocking callback is run off the control I/O thread.
 pub type TrustConfirm = Arc<dyn Fn(&TrustPrompt) -> Result<bool, String> + Send + Sync>;
 
 /// Why certificate verification refused a connection. Never contains an
