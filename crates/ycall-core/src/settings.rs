@@ -125,6 +125,10 @@ pub fn bookmark_options(
         default_channel: bookmark.default_channel.clone(),
         password,
         channel_password,
+        allow_insecure: false,
+        trust_fingerprint: None,
+        reset_pin: None,
+        trust_confirm: None,
     })
 }
 

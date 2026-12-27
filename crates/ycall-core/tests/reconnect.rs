@@ -56,7 +56,9 @@ async fn initial_connection_failure_is_not_retried() {
         nickname: "alice".into(),
         ..Bookmark::default()
     };
-    let options = bookmark_options(&bookmark, platform()).unwrap();
+    let options = bookmark_options(&bookmark, platform())
+        .unwrap()
+        .with_allow_insecure(true);
     let policy = ReconnectPolicy {
         initial_delay_ms: 50,
         max_delay_ms: 100,

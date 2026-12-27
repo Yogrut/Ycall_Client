@@ -6,11 +6,12 @@ use crate::identity::Identity;
 use crate::models::{Snapshot, TextMessage, VoiceEndpoint};
 use crate::protection::KeyProtection;
 use crate::reconnect::{ReconnectPolicy, ReconnectStatus};
+use crate::tls::{self, TlsFailure, TlsObservation, TrustConfirm, TrustPrompt};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -21,7 +22,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,38 @@ pub struct Options {
     pub(crate) password: String,
     pub(crate) channel_password: String,
     pub(crate) default_channel: String,
+    /// Explicitly permit legacy plaintext HTTP/WS for loopback servers.
+    pub allow_insecure: bool,
+    /// Non-interactive first-use confirmation value (`--trust-fingerprint`).
+    /// It never overrides an existing pin and never bypasses a pin mismatch.
+    pub trust_fingerprint: Option<String>,
+    /// Explicit local reset of one server UUID's pins (`--reset-pin`) before
+    /// connecting. Only this local command can trigger a new TOFU for a UUID.
+    pub reset_pin: Option<String>,
+    /// Interactive first-use confirmation callback (`--trust-fingerprint` is
+    /// the non-interactive alternative). Without either, first use fails.
+    pub trust_confirm: Option<TrustConfirm>,
+}
+impl Options {
+    pub fn with_allow_insecure(mut self, allow: bool) -> Self {
+        self.allow_insecure = allow;
+        self
+    }
+
+    pub fn with_trust_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.trust_fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    pub fn with_reset_pin(mut self, server_id: impl Into<String>) -> Self {
+        self.reset_pin = Some(server_id.into());
+        self
+    }
+
+    pub fn with_trust_confirm(mut self, confirm: TrustConfirm) -> Self {
+        self.trust_confirm = Some(confirm);
+        self
+    }
 }
 impl Drop for Options {
     fn drop(&mut self) {
@@ -103,18 +136,95 @@ fn edit(state: &Mutex<Status>, action: impl FnOnce(&mut Status)) {
     status.revision += 1;
 }
 pub fn origin(address: &str) -> Result<String, String> {
-    let url = url::Url::parse(address).map_err(|_| "请输入完整 HTTP/HTTPS 服务器地址")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
+    let raw = address.trim();
+    if raw.is_empty() {
+        return Err("请输入服务器地址（host:port 或 https://host:port）".into());
+    }
+    // Missing scheme defaults to https; old http:// addresses remain http and
+    // are never auto-upgraded. ws/wss are accepted as aliases for http/https.
+    let candidate = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("https://{raw}")
+    };
+    let mut url = url::Url::parse(&candidate)
+        .map_err(|_| "请输入完整服务器地址（host:port 或 https://host:port）")?;
+    let normalized_scheme = match url.scheme() {
+        "http" | "ws" => "http",
+        "https" | "wss" => "https",
+        _ => {
+            return Err(
+                "只支持 https/wss（或 host:port）；http/ws 需显式使用 --allow-insecure 且仅限回环"
+                    .into(),
+            );
+        }
+    };
+    if url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
         || url.path() != "/"
     {
-        return Err("请输入不含路径和账户的 HTTP/HTTPS 服务器地址".into());
+        return Err("请输入不含路径和账户的服务器地址（host:port 或 https://host:port）".into());
     }
+    url.set_scheme(normalized_scheme)
+        .map_err(|_| "服务器地址协议无效".to_string())?;
     Ok(url.origin().ascii_serialization())
+}
+
+pub fn is_loopback_origin(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Validate scheme/trust-option policy after normalizing the address.
+fn validate_transport(address: &str, options: &Options) -> Result<(), String> {
+    let insecure = address.starts_with("http://");
+    if insecure {
+        if !options.allow_insecure {
+            return Err(if is_loopback_origin(address) {
+                "警告：未加密的 HTTP/WS 连接已被拒绝；请改用 https/wss，仅在回环测试时显式加 --allow-insecure"
+                    .into()
+            } else {
+                "警告：非回环地址的明文 HTTP/WS 连接被拒绝；请改用 https/wss（--allow-insecure 仅允许回环）"
+                    .into()
+            });
+        }
+        if !is_loopback_origin(address) {
+            return Err(
+                "警告：非回环地址的明文 HTTP/WS 连接被拒绝；请改用 https/wss（--allow-insecure 仅允许回环）"
+                    .into(),
+            );
+        }
+        if options.trust_fingerprint.is_some() {
+            return Err("--trust-fingerprint 仅用于 TLS 连接；明文模式没有证书指纹".into());
+        }
+    }
+    if let Some(fingerprint) = &options.trust_fingerprint
+        && !tls::is_valid_fingerprint(fingerprint)
+    {
+        return Err("--trust-fingerprint 必须是 43 位 base64url SPKI SHA-256 指纹".into());
+    }
+    if let Some(server_id) = &options.reset_pin {
+        tls::validate_server_id(server_id)?;
+    }
+    Ok(())
+}
+
+fn validated_origin(options: &Options) -> Result<String, String> {
+    let address = origin(&options.address)?;
+    validate_transport(&address, options)?;
+    Ok(address)
 }
 fn validate_snapshot(value: &Value, uid: &str) -> Result<(), String> {
     let channels = value["channels"].as_array().ok_or("服务器频道数据无效")?;
@@ -352,79 +462,212 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
     let policy = ctx.policy;
     let reconnecting = ctx.reconnecting;
 
-    let endpoint = format!("{}/api/ycall/ws", address.replacen("http", "ws", 1));
+    let insecure = address.starts_with("http://");
+    let endpoint = if let Some(rest) = address.strip_prefix("https://") {
+        format!("wss://{rest}/api/ycall/ws")
+    } else if let Some(rest) = address.strip_prefix("http://") {
+        format!("ws://{rest}/api/ycall/ws")
+    } else {
+        return Err(RunError::terminal("服务器地址协议无效"));
+    };
     let config = WebSocketConfig::default()
         .max_message_size(Some(150000))
         .max_frame_size(Some(150000));
     let connect_timeout = ctx.budget.map_or(CONNECT_TIMEOUT, |budget| {
         budget.clamp(CONNECT_TIMEOUT / 100, CONNECT_TIMEOUT)
     });
-    let (mut socket, _) = timeout(
+    let observation = if insecure {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(TlsObservation::default())))
+    };
+    let (cert_pins, expected_uuid, connector) = if insecure {
+        (BTreeMap::new(), None, Some(Connector::Plain))
+    } else {
+        let cert_pins = tls::load_cert_pins(directory).map_err(RunError::terminal)?;
+        let origin_pins = crate::pins::load(directory).map_err(RunError::terminal)?;
+        let expected_uuid = origin_pins.get(address).cloned();
+        let observation = observation.clone().expect("TLS observation created");
+        let config = tls::client_config(cert_pins.clone(), expected_uuid.as_deref(), observation)
+            .map_err(RunError::terminal)?;
+        (cert_pins, expected_uuid, Some(Connector::Rustls(config)))
+    };
+    let connect_result = timeout(
         connect_timeout,
-        tokio_tungstenite::connect_async_with_config(endpoint, Some(config), true),
+        connect_async_tls_with_config(endpoint, Some(config), true, connector),
     )
     .await
-    .map_err(|_| RunError::timeout("连接超时", "连接服务器超时"))?
-    .map_err(|error| {
-        RunError::transport(format!(
-            "无法连接，请检查地址、HTTP/HTTPS 协议及证书：{error}"
-        ))
-    })?;
+    .map_err(|_| RunError::timeout("连接超时", "连接服务器超时"))?;
+    let (mut socket, _) = match connect_result {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(observation) = &observation {
+                let observation = observation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(failure) = &observation.failure {
+                    return Err(RunError::terminal(failure.message()));
+                }
+            }
+            return Err(RunError::transport(format!(
+                "无法连接，请检查地址、HTTPS 协议及服务器证书：{error}"
+            )));
+        }
+    };
 
     let handshake_timeout = ctx.budget.map_or(HANDSHAKE_TIMEOUT, |budget| {
         budget.clamp(HANDSHAKE_TIMEOUT / 100, HANDSHAKE_TIMEOUT)
     });
-    let handshake = async {
-        let challenge = receive(&mut socket).await?;
-        let server = challenge["server"]
-            .as_str()
-            .filter(|server| !server.is_empty() && server.len() <= 64)
-            .ok_or_else(|| RunError::terminal("服务器身份无效"))?
-            .to_owned();
-        let nonce = challenge["nonce"]
-            .as_str()
-            .ok_or_else(|| RunError::terminal("服务器挑战无效"))?;
-        if challenge["type"] != "challenge"
-            || challenge["version"] != 1
-            || STANDARD
-                .decode(nonce)
-                .map_or(true, |bytes| bytes.len() != 32)
-        {
-            return Err(RunError::terminal("服务器协议不兼容"));
-        }
+    let challenge = timeout(handshake_timeout, receive(&mut socket))
+        .await
+        .map_err(|_| RunError::timeout("身份验证超时", "身份验证超时"))??;
+    let server = challenge["server"]
+        .as_str()
+        .filter(|server| !server.is_empty() && server.len() <= 64)
+        .ok_or_else(|| RunError::terminal("服务器身份无效"))?
+        .to_owned();
+    let nonce = challenge["nonce"]
+        .as_str()
+        .ok_or_else(|| RunError::terminal("服务器挑战无效"))?
+        .to_owned();
+    if challenge["type"] != "challenge"
+        || challenge["version"] != 1
+        || STANDARD
+            .decode(&nonce)
+            .map_or(true, |bytes| bytes.len() != 32)
+    {
+        return Err(RunError::terminal("服务器协议不兼容"));
+    }
+    let password_required = challenge["password_required"]
+        .as_bool()
+        .ok_or_else(|| RunError::terminal("服务器密码状态无效"))?;
+    let channel_password_required = challenge["channel_password_required"]
+        .as_bool()
+        .ok_or_else(|| RunError::terminal("频道密码状态无效"))?;
+    edit(state, |status| {
+        status.password_required = password_required;
+        status.channel_password_required = channel_password_required;
+    });
+    if (password_required && options.password.is_empty())
+        || (channel_password_required && options.channel_password.is_empty())
+    {
+        return Err(RunError::terminal("请输入连接密码"));
+    }
+    let reconnect_supported = challenge["reconnect"].as_bool() == Some(true);
+    let send_reconnect = reconnecting && reconnect_supported;
+
+    let mut tls_cert: Option<tls::CertInfo> = None;
+    if insecure {
         crate::pins::pin(directory, address, &server, false).map_err(RunError::terminal)?;
-        let password_required = challenge["password_required"]
-            .as_bool()
-            .ok_or_else(|| RunError::terminal("服务器密码状态无效"))?;
-        let channel_password_required = challenge["channel_password_required"]
-            .as_bool()
-            .ok_or_else(|| RunError::terminal("频道密码状态无效"))?;
-        edit(state, |status| {
-            status.password_required = password_required;
-            status.channel_password_required = channel_password_required;
-        });
-        if (password_required && options.password.is_empty())
-            || (channel_password_required && options.channel_password.is_empty())
+    } else {
+        let observation = observation.as_ref().expect("TLS observation created");
+        let cert = observation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cert
+            .clone()
+            .ok_or_else(|| RunError::terminal("TLS 服务器证书信息缺失"))?;
+        if cert.server_id != server {
+            let old = expected_uuid
+                .as_ref()
+                .and_then(|expected| cert_pins.get(expected))
+                .or_else(|| cert_pins.get(&server))
+                .cloned()
+                .unwrap_or_default();
+            return Err(RunError::terminal(format!(
+                "服务器证书 SAN UUID 与 Challenge 不一致：证书 {}（新指纹：{}）/ 挑战 {}；旧指纹：{}；已拒绝连接，未自动替换 pin。",
+                cert.server_id,
+                cert.fingerprint,
+                server,
+                if old.is_empty() {
+                    "无已保存指纹".to_owned()
+                } else {
+                    old.join("、")
+                }
+            )));
+        }
+        if let Some(expected) = &expected_uuid
+            && expected != &server
         {
-            return Err(RunError::terminal("请输入连接密码"));
+            let old = cert_pins.get(expected).cloned().unwrap_or_default();
+            return Err(RunError::terminal(
+                TlsFailure::ServerIdChanged {
+                    old_server_id: expected.clone(),
+                    old,
+                    new_server_id: server.clone(),
+                    new: cert.fingerprint.clone(),
+                }
+                .message(),
+            ));
         }
-        // S2 capability negotiation: only send the optional reconnect flag
-        // when the server advertised it; otherwise keep the old Auth shape.
-        let reconnect_supported = challenge["reconnect"].as_bool() == Some(true);
-        let send_reconnect = reconnecting && reconnect_supported;
-        let mut auth = json!({
-            "type": "auth",
-            "version": 1,
-            "audience": address,
-            "public_key": identity.public,
-            "signature": identity.sign(&server, nonce, address),
-            "nickname": options.nickname,
-            "password": options.password,
-            "channel_password": options.channel_password,
-        });
-        if send_reconnect {
-            auth["reconnect"] = json!(true);
+        let stored_fps = cert_pins.get(&server).cloned().unwrap_or_default();
+        let needs_confirmation = expected_uuid.is_none() || stored_fps.is_empty();
+        let preset = options.trust_fingerprint.as_deref();
+        let mut preset_ok = false;
+        if let Some(preset) = preset {
+            if preset != cert.fingerprint {
+                return Err(RunError::terminal(format!(
+                    "--trust-fingerprint 不匹配：期望 {preset}，服务器 {server} 的证书指纹为 {}；已拒绝连接，未发送认证",
+                    cert.fingerprint
+                )));
+            }
+            preset_ok = true;
         }
+        if needs_confirmation {
+            if reconnecting {
+                return Err(RunError::terminal(format!(
+                    "重连时服务器证书指纹尚未确认（{}，{server}）；已终止，不自动重试，也不弹确认",
+                    cert.fingerprint
+                )));
+            }
+            if !preset_ok {
+                let prompt = TrustPrompt {
+                    server_id: server.clone(),
+                    fingerprint: cert.fingerprint.clone(),
+                    previous_fingerprints: stored_fps.clone(),
+                };
+                match &options.trust_confirm {
+                    Some(confirm) => {
+                        edit(state, |status| {
+                            status.message =
+                                format!("等待确认服务器证书指纹：{}", cert.fingerprint);
+                        });
+                        let accepted = confirm(&prompt).map_err(|error| {
+                            RunError::terminal(format!("确认服务器证书指纹失败：{error}"))
+                        })?;
+                        if !accepted {
+                            return Err(RunError::terminal(format!(
+                                "未确认服务器证书指纹（{}），已取消连接；未发送认证",
+                                cert.fingerprint
+                            )));
+                        }
+                    }
+                    None => {
+                        return Err(RunError::terminal(format!(
+                            "首次连接需要确认服务器证书指纹：{}（服务器 {server}）；请交互确认，或使用 --trust-fingerprint 预置；未发送认证",
+                            cert.fingerprint
+                        )));
+                    }
+                }
+            }
+        }
+        tls_cert = Some(cert);
+    }
+
+    let mut auth = json!({
+        "type": "auth",
+        "version": 1,
+        "audience": address,
+        "public_key": identity.public,
+        "signature": identity.sign(&server, &nonce, address),
+        "nickname": options.nickname,
+        "password": options.password,
+        "channel_password": options.channel_password,
+    });
+    if send_reconnect {
+        auth["reconnect"] = json!(true);
+    }
+    let handshake = async {
         send(&mut socket, auth).await?;
         let welcome = receive(&mut socket).await?;
         if welcome["type"] == "end" {
@@ -443,6 +686,13 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
         }
         let snapshot =
             parse_snapshot(&welcome["snapshot"], &identity.uid).map_err(RunError::terminal)?;
+        // First-use/reset pins are only persisted after explicit confirmation
+        // (or preset) AND a valid Welcome; reconnect with existing pins is a
+        // no-op that keeps both pin files byte-for-byte unchanged.
+        if let Some(cert) = &tls_cert {
+            tls::remember_cert_pin(directory, &server, &cert.fingerprint)
+                .map_err(RunError::terminal)?;
+        }
         crate::pins::pin(directory, address, &server, true).map_err(RunError::terminal)?;
         Ok::<(Snapshot, String, bool), RunError>((snapshot, server, send_reconnect))
     };
@@ -701,7 +951,7 @@ async fn supervisor(
     if let Err(error) = policy.validate() {
         return Err(format!("重连参数无效：{error}"));
     }
-    let address = origin(&options.address)?;
+    let address = validated_origin(&options)?;
     let identity = Identity::load(&directory, protection)?;
     edit(&state, |status| status.uid = identity.uid.clone());
     let mut generation = 0u64;
@@ -820,13 +1070,16 @@ impl Connection {
         protection: &'static dyn KeyProtection,
         policy: ReconnectPolicy,
     ) -> Result<Self, String> {
-        origin(&options.address)?;
+        validated_origin(&options)?;
         if options.nickname.trim().is_empty() || options.nickname.chars().count() > 64 {
             return Err("请输入有效昵称".into());
         }
         policy
             .validate()
             .map_err(|error| format!("重连参数无效：{error}"))?;
+        if let Some(server_id) = options.reset_pin.as_deref() {
+            tls::reset_pin(&directory, server_id)?;
+        }
         let state = Arc::new(Mutex::new(Status::default()));
         let cancel = CancellationToken::new();
         let (commands, receiver) = mpsc::channel(8);
@@ -1167,6 +1420,10 @@ mod tests {
             password: String::new(),
             channel_password: "pw".into(),
             default_channel: "Text".into(),
+            allow_insecure: false,
+            trust_fingerprint: None,
+            reset_pin: None,
+            trust_confirm: None,
         };
         let snapshot = parse_snapshot(&valid_snapshot(), &uid()).unwrap();
         update_resume(&mut resume, &options, &snapshot, &uid());
