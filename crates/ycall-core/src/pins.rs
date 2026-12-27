@@ -7,8 +7,23 @@ use std::{
 };
 
 pub(crate) fn pin(directory: &Path, address: &str, server: &str, save: bool) -> Result<(), String> {
+    let mut pins = load(directory)?;
+    if pins.get(address).is_some_and(|known| known != server) {
+        return Err("服务器身份已改变，请核对地址和服务器后再连接".into());
+    }
+    if save && !pins.contains_key(address) {
+        if pins.len() >= 100 {
+            return Err("服务器身份记录已满".into());
+        }
+        pins.insert(address.into(), server.into());
+        write(directory, &pins)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load(directory: &Path) -> Result<BTreeMap<String, String>, String> {
     let path = directory.join("server-pins.json");
-    let mut pins: BTreeMap<String, String> = match std::fs::File::open(&path) {
+    let pins = match std::fs::File::open(&path) {
         Ok(file) => {
             let mut bytes = Vec::new();
             file.take(65537)
@@ -22,21 +37,16 @@ pub(crate) fn pin(directory: &Path, address: &str, server: &str, save: bool) -> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e.to_string()),
     };
-    if pins.get(address).is_some_and(|known| known != server) {
-        return Err("服务器身份已改变，请核对地址和服务器后再连接".into());
-    }
-    if save && !pins.contains_key(address) {
-        if pins.len() >= 100 {
-            return Err("服务器身份记录已满".into());
-        }
-        pins.insert(address.into(), server.into());
-        let temporary = directory.join("server-pins.pending");
-        let mut file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
-        file.write_all(&serde_json::to_vec(&pins).map_err(|e| e.to_string())?)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        drop(file);
-        crate::fs::replace(&temporary, &path)?;
-    }
-    Ok(())
+    Ok(pins)
+}
+
+pub(crate) fn write(directory: &Path, pins: &BTreeMap<String, String>) -> Result<(), String> {
+    let path = directory.join("server-pins.json");
+    let temporary = directory.join("server-pins.pending");
+    let mut file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
+    file.write_all(&serde_json::to_vec(pins).map_err(|e| e.to_string())?)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    crate::fs::replace(&temporary, &path)
 }
