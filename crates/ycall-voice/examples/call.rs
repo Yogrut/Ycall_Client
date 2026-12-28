@@ -6,11 +6,13 @@
 //!
 //! Optional: `--data-dir DIR` (default `%LOCALAPPDATA%\Ycall\Desktop`),
 //! `--seconds N` (run N seconds after Live, then stop; default: until Ctrl+C).
-//! TLS trust: first use prints the SPKI fingerprint and waits for console
-//! confirmation; `--trust-fingerprint <43>` presets it, `--reset-pin <uuid>`
-//! explicitly forgets a UUID's pins. HTTP/WS needs `--allow-insecure` and is
-//! accepted only for loopback (legacy tests). `--server` accepts host:port
-//! (default https) or an explicit https/wss URL.
+//! TLS trust: default first use silently remembers the SPKI fingerprint and
+//! prints one line; `--confirm-new-servers` asks for `y` on first use.
+//! Fingerprint/UUID changes always show a prominent old/new warning and need
+//! explicit `y`; auto reconnect never accepts changes. `--trust-fingerprint
+//! <43>` presets first use, `--reset-pin <uuid>` explicitly forgets a UUID's
+//! pins. HTTP/WS needs `--allow-insecure` and is accepted only for loopback.
+//! `--server` accepts host:port (default https) or an explicit https/wss URL.
 //!
 //! 5b options: `--list-devices`, `--input-device NAME`, `--output-device NAME`,
 //! `--ptt` (hold SPACE to talk), `--no-vad`, `--vad-threshold N`,
@@ -95,6 +97,7 @@ struct Args {
     allow_insecure: bool,
     trust_fingerprint: Option<String>,
     reset_pin: Option<String>,
+    confirm_new_servers: bool,
 }
 
 #[cfg(windows)]
@@ -146,6 +149,7 @@ fn parse_args() -> Result<Args, String> {
     let mut allow_insecure = false;
     let mut trust_fingerprint: Option<String> = None;
     let mut reset_pin: Option<String> = None;
+    let mut confirm_new_servers = false;
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut index = 0usize;
     while index < raw.len() {
@@ -362,6 +366,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-reconnect" => no_reconnect = true,
             "--allow-insecure" => allow_insecure = true,
+            "--confirm-new-servers" => confirm_new_servers = true,
             "--trust-fingerprint" => {
                 trust_fingerprint = Some(
                     raw.get(index)
@@ -415,7 +420,8 @@ fn parse_args() -> Result<Args, String> {
                     "用法: call --server HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
                      \x20      [--data-dir DIR] [--seconds N]\n\
                      \x20      [--trust-fingerprint <43 位 SPKI SHA-256 指纹>] [--reset-pin <服务器 UUID>]\n\
-                     \x20      首次连接在控制台确认指纹（独立超时 120 秒，超时视为取消）；确认前不会登录\n\
+                     \x20      [--confirm-new-servers（严格模式：首次连接也询问确认）]\n\
+                     \x20      首次连接默认静默记住指纹；指纹/UUID 变化会醒目警告并要求输入 y；自动重连遇变化直接终止\n\
                      \x20      [--allow-insecure（仅回环明文，默认拒绝）]\n\
                      \x20      [--list-devices] [--input-device NAME] [--output-device NAME]\n\
                      \x20      [--ptt] [--no-vad] [--vad-threshold RMS] [--vad-hangover-ms MS] [--ptt-release-ms MS]\n\
@@ -486,6 +492,7 @@ fn parse_args() -> Result<Args, String> {
             allow_insecure,
             trust_fingerprint,
             reset_pin,
+            confirm_new_servers,
         });
     }
     if !(1..=5).contains(&playback_target_frames) {
@@ -580,6 +587,7 @@ fn parse_args() -> Result<Args, String> {
         allow_insecure,
         trust_fingerprint,
         reset_pin,
+        confirm_new_servers,
     })
 }
 
@@ -610,26 +618,86 @@ async fn wait_status(
 }
 
 #[cfg(windows)]
+fn console_trust_notice() -> ycall_core::TrustNotice {
+    std::sync::Arc::new(|cert: &ycall_core::tls::CertInfo| {
+        println!(
+            "已记住服务器指纹 {}（服务器 {}）",
+            cert.fingerprint, cert.server_id
+        );
+    })
+}
+
+#[cfg(windows)]
 fn console_trust_confirm() -> ycall_core::TrustConfirm {
     use std::io::{BufRead, Write};
     std::sync::Arc::new(|prompt: &ycall_core::TrustPrompt| {
         println!();
-        println!("==== 首次连接 / 重新确认服务器指纹 ====");
-        println!("服务器 UUID: {}", prompt.server_id);
-        println!("证书 SPKI SHA-256 指纹: {}", prompt.fingerprint);
-        if !prompt.previous_fingerprints.is_empty() {
-            println!(
-                "此前保存的指纹: {}",
-                prompt.previous_fingerprints.join("、")
-            );
+        let previous = if prompt.previous_fingerprints.is_empty() {
+            "（无已保存指纹）".to_owned()
+        } else {
+            prompt.previous_fingerprints.join("、")
+        };
+        match prompt.kind {
+            ycall_core::TrustPromptKind::ConfirmNewServer => {
+                println!("==== 首次连接：确认服务器指纹（严格模式）====");
+                println!("服务器 UUID: {}", prompt.server_id);
+                println!("证书 SPKI SHA-256 指纹: {}", prompt.fingerprint);
+                if !prompt.previous_fingerprints.is_empty() {
+                    println!("此前保存的指纹: {previous}");
+                }
+                println!("请与服务器管理员显示的指纹逐字核对。");
+                println!(
+                    "原生客户端无密码，本步只需输入 y 确认；确认前不会登录，也不会发送登录信息。"
+                );
+                println!(
+                    "确认后才会重新建立连接并登录。等待确认最长 {} 秒，超时视为取消。",
+                    ycall_core::DEFAULT_TRUST_CONFIRM_TIMEOUT.as_secs()
+                );
+            }
+            ycall_core::TrustPromptKind::IdentityChange(kind) => {
+                println!(
+                    "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+                );
+                match kind {
+                    ycall_core::IdentityChangeKind::FingerprintChanged => {
+                        println!("⚠ 严重警告：服务器证书指纹已改变！");
+                        println!("服务器 UUID: {}", prompt.server_id);
+                        println!("旧指纹: {previous}");
+                        println!("新指纹: {}", prompt.fingerprint);
+                    }
+                    ycall_core::IdentityChangeKind::ServerIdChanged => {
+                        println!("⚠ 严重警告：服务器 UUID 已改变！");
+                        println!(
+                            "旧服务器 UUID: {}",
+                            prompt.old_server_id.as_deref().unwrap_or("（未知）")
+                        );
+                        println!("旧指纹: {previous}");
+                        println!("新服务器 UUID: {}", prompt.server_id);
+                        println!("新指纹: {}", prompt.fingerprint);
+                    }
+                }
+                println!(
+                    "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+                );
+                println!("这可能表示服务器更换了证书或更换了服务器，也可能是中间人攻击。");
+                println!("请通过可靠渠道与管理员逐字核对以上完整指纹后再决定。");
+                println!(
+                    "本步需输入 y 明确确认接受新的服务器身份，其他任意输入取消；原生客户端无密码，确认前不会登录，也不会发送登录信息。"
+                );
+                println!(
+                    "等待确认最长 {} 秒，超时视为取消（不修改任何 pin 记录）。",
+                    ycall_core::DEFAULT_TRUST_CONFIRM_TIMEOUT.as_secs()
+                );
+            }
         }
-        println!("请与服务器管理员显示的指纹逐字核对。");
-        println!("原生客户端无密码，本步只需输入 y 确认；确认前不会登录，也不会发送登录信息。");
-        println!(
-            "确认后才会重新建立连接并登录。等待确认最长 {} 秒，超时视为取消。",
-            ycall_core::DEFAULT_TRUST_CONFIRM_TIMEOUT.as_secs()
-        );
-        print!("信任并继续？输入 y 确认，其他任意输入取消: ");
+        match prompt.kind {
+            ycall_core::TrustPromptKind::ConfirmNewServer => {
+                print!("信任并继续？输入 y 确认，其他任意输入取消: ");
+            }
+            ycall_core::TrustPromptKind::IdentityChange(_) => {
+                print!("确认接受新的服务器身份并继续？输入 y 明确确认接受，其他任意输入取消: ");
+            }
+        }
         std::io::stdout()
             .flush()
             .map_err(|error| error.to_string())?;
@@ -792,7 +860,7 @@ async fn run_async() -> Result<(), String> {
     if let Some(uuid) = args.reset_pin.as_deref() {
         let report = ycall_core::tls::reset_pin(&args.data_dir, uuid)?;
         println!(
-            "已显式重置 pin：UUID {uuid}（证书 pin：{}，来源 pin：{} 条）；下次连接将重新确认指纹。",
+            "已显式重置 pin：UUID {uuid}（证书 pin：{}，来源 pin：{} 条）；下次连接将按首次连接策略处理（默认静默记住，加 --confirm-new-servers 时询问）。",
             if report.cert_removed {
                 "已删除"
             } else {
@@ -813,7 +881,9 @@ async fn run_async() -> Result<(), String> {
     let mut options = bookmark_options(&bookmark, platform())?;
     options.allow_insecure = args.allow_insecure;
     options.trust_fingerprint = args.trust_fingerprint.clone();
+    options.confirm_new_servers = args.confirm_new_servers;
     options.trust_confirm = Some(console_trust_confirm());
+    options.trust_notice = Some(console_trust_notice());
     let connection = Arc::new(Connection::start_with_policy(
         args.data_dir.clone(),
         options,

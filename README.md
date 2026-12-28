@@ -2,15 +2,17 @@
 
 Windows 桌面客户端，**Rust + GPUI**（`gpui-kit 0.9.1`）。界面与逻辑全部在 Rust 内，不依赖 Qt/QML、C++ 或 .NET。
 
-## TLS 客户端接入（2026-12-27）
+## TLS 客户端接入与 TOFU 策略（2026-12-27 / 2026-12-28）
 
 - 控制 WS 改用 `tokio-tungstenite 0.29` 的 `connect_async_tls_with_config` + `Connector::Rustls`；`rustls 0.23.46` + `ring`，只启用 TLS 1.3；移除 native-tls/SChannel 控制栈；`ycall-core` 的 Windows 依赖树无 native-tls/SChannel，`rustls` 与 `ring` 各一份。
 - 独立模块 `crates/ycall-core/src/tls.rs`（不依赖 axum/reqwest 类型）：自定义 `ServerCertVerifier` 只接受 `server-certs.json` 中的 SPKI SHA-256 pin，校验证书 SAN `urn:ycall:server:<uuid>` 与有效期；无系统根/无回退；TLS 1.3 握手签名委托 `rustls::crypto::verify_tls13_signature`；关闭会话恢复与 0-RTT（`Resumption::disabled()`、`enable_early_data=false`）。
-- **首次连接 TOFU（两阶段）**：先建立一次仅用于取指纹的 TLS/WS 探测连接，收到 Challenge 并校验证书身份后立即关闭（不发送 Auth）；随后显示服务器 UUID 与证书指纹并等待确认。确认等待独立计时 120 秒（`Options::trust_confirm_timeout`），不计入 10 秒连接/12 秒握手超时；拒绝或超时均视为取消，不登录、不发送登录信息、不保存 pin。确认后重新建立正式连接，第二次握手只接受刚确认的 (UUID, SPKI) 作为内存预置 pin；验证通过并收到有效 Welcome 后才保存 `server-pins.json[origin]` 与 `server-certs.json[UUID]`。探测连接在等待前关闭，避免服务端 Challenge 后 15 秒的认证/准入超时在人工确认期间关掉连接，同时防止第二次握手被换成其他证书。控制台提示写明原生客户端无密码、本步只需输入 `y`、确认前不会登录。`--trust-fingerprint <43 位 base64url 指纹>` 仍可非交互预置（只匹配本次证书；错误即拒绝）；`--reset-pin <UUID>` 是唯一显式重置该 UUID 的 pin（同时移除 `server-certs` 条目和指向该 UUID 的 `server-pins` 条目）后重新 TOFU 的途径。
-- **指纹或 UUID 变化**：立即终止、提示旧/新指纹（与 UUID），不自动替换 pin、不重试、不弹确认。重连状态机把证书 pin 不匹配视为 terminal error。`server-pins.json`、`settings.json`、`identity.dpapi` 的格式与字节语义不变；首次成功连接只在 `server-pins.json` 新增该 HTTPS origin 条目，新文件仅 `server-certs.json`（UUID→SPKI 列表；≤64 KiB、≤100 UUID；临时文件 + fsync + 原子替换；损坏/超限 fail closed 并保留原文件）。
-- **地址**：书签/`--server` 接受 `host:port`（默认 https）、`https://`、`wss://`（规范化为 https）；`http/ws` 仅在显式 `--allow-insecure` 且回环时允许，非回环一律拒绝并警告；旧 `http://` 书签不自动升级、不复用旧 HTTP pin。日志/输出不打印服务器地址、PEM、token；只显示指纹；`call` 示例在控制台显示指纹并等待 `y` 确认。
-- 控制台联调入口：`cargo run -p ycall-voice --example call -- --server HOST:PORT --channel lobby --nickname alice`（可选 `--trust-fingerprint`、`--reset-pin`、`--allow-insecure`、`--no-fec` 等）。`cloud-call.ps1` 已同步：`host:port` 输入、默认 https、`-NoFec`/`-AllowInsecure`/`-TrustFingerprint`/`-ResetPin`，不再打印服务器地址或无默认端口。
-- 未做（按范围）：HTTP 文件客户端、独立文件端口、GPUI 首次信任界面、双 pin 轮换、Challenge 签名。`ycall-client` 的 GPUI 首次连接目前不会自动确认（无交互回调），需后续界面接入；控制台 `call`/测试使用同一 core 回调。
+- **首次连接 TOFU（默认静默；严格模式可选）**：默认首次连接/新 origin 不询问，静默接受并在收到有效 Welcome 后保存 `server-pins.json[origin]` 与 `server-certs.json[UUID]`；`call` 在成功记住后只打印一行 `已记住服务器指纹 <43 位指纹>（服务器 <UUID>）`。`--confirm-new-servers`（脚本 `-ConfirmNewServers`）启用严格模式：首次/记录不全仍走两阶段确认——探测连接先关闭、独立 120 秒超时（不计入 10 秒连接/12 秒握手超时）、输入 `y`/`yes`；确认后第二次握手固定刚确认的 `(UUID, SPKI)`，收到有效 Welcome 后才落盘。`--trust-fingerprint <43 位 base64url 指纹>` 在首次/记录不全且匹配时可非交互预置（严格模式也不再询问）；错误在 Auth 前拒绝，不覆盖已有 pin，也不能代替变更确认。`--reset-pin <UUID>` 仍清除该 UUID 的证书 pin 和指向它的 origin pin；清除后按首次策略处理（默认静默；严格模式询问）。
+- **指纹或 UUID 变化**：无论默认/严格模式或是否带 `--trust-fingerprint`，都显示醒目警告并**完整**列出旧/新指纹（UUID 变化也列出旧/新 UUID），必须输入 `y`/`yes` 明确确认；拒绝、超时或 Auth 前失败都不发送登录信息、不修改 pin。接受后，在有效 Welcome 之后更新记录：同 UUID 用新指纹替换旧指纹；UUID 变化把 origin 改指新 UUID 并写入新指纹，旧 UUID 的证书记录保留（由 `--reset-pin` 清理）；始终先写证书 pin、后更新 origin。变更接受路径仍为两阶段：探测连接**不带 pin、只取证书和 Challenge、不发送 Auth、取到后立即关闭** → 用户确认 → 正式连接以刚确认的身份作为内存预置 pin。没有确认回调时变更一律拒绝（fail closed），不静默接受。
+- **自动重连遇变化**：自动重连遇到指纹或 UUID 变化立即终止，绝不自动接受、不弹确认、不修改任何记录；`Connection::subscribe()` 发出 `ConnectionEvent::ServerIdentityChanged`（含变化类型、旧/新 UUID、完整旧/新指纹，不含地址/端口）；当前界面尚未消费该事件。手动重新连接可走醒目的变更警告确认。
+- **存储**：`server-pins.json`、`server-certs.json`、`settings.json`、`identity.dpapi` 的格式与字节语义不变；普通首次成功连接只在 `server-pins.json` 新增该 HTTPS origin 条目，新文件仅 `server-certs.json`（UUID→SPKI 列表；≤64 KiB、≤100 UUID；临时文件 + fsync + 原子替换；损坏/超限 fail closed 并保留原文件）。普通重连/未变化连接的 pin 文件保持字节不变。
+- **地址**：书签/`--server` 接受 `host:port`（默认 https）、`https://`、`wss://`（规范化为 https）；`http/ws` 仅在显式 `--allow-insecure` 且回环时允许，非回环一律拒绝并警告；旧 `http://` 书签不自动升级、不复用旧 HTTP pin。日志/输出不打印服务器地址、PEM、token；只显示服务器 UUID 与完整指纹。
+- 控制台联调入口：`cargo run -p ycall-voice --example call -- --server HOST:PORT --channel lobby --nickname alice`（可选 `--confirm-new-servers`、`--trust-fingerprint`、`--reset-pin`、`--allow-insecure`、`--no-fec` 等）。`cloud-call.ps1` 已同步：`host:port` 输入、默认 https、`-ConfirmNewServers`/`-NoFec`/`-AllowInsecure`/`-TrustFingerprint`/`-ResetPin`，不再打印服务器地址或无默认端口。
+- 未做（按范围）：HTTP 文件客户端、独立文件端口、GPUI 首次信任界面、双 pin 轮换、Challenge 签名。`ycall-client` 的 GPUI 尚未接入变更确认回调与自动重连事件；默认首次连接按 TOFU 静默记住，严格模式或变更需要后续 UI 提供确认回调。
 
 ## 结构
 
@@ -53,7 +55,7 @@ cargo run --release -- D:\path\to\data
 
 ## 语音传输集成测试
 
-`ycall-voice` 的 `transport`、`codec_loopback`、`call` 集成测试需要真实的 **`feat/tls-server`** 服务端（TLS 1.3 + 临时 DB），默认 `#[ignore]`，不会随普通 `cargo test` 运行。测试用测试用直通 `KeyProtection`（不走 Windows DPAPI）；首次连接由测试 harness 自动确认当前临时服务器证书（TOFU/指纹/重置的专门测试见 `ycall-core/tests/tls_trust.rs` 与 `tls_interop.rs`）。Linux 也可跑非 Windows 音频部分。
+`ycall-voice` 的 `transport`、`codec_loopback`、`call` 集成测试需要真实的 **`feat/tls-server`** 服务端（TLS 1.3 + 临时 DB），默认 `#[ignore]`，不会随普通 `cargo test` 运行。测试用测试用直通 `KeyProtection`（不走 Windows DPAPI）；首次连接按默认静默 TOFU 记住当前临时服务器证书（TOFU/严格模式/变更/事件/指纹/重置的专门测试见 `ycall-core/tests/tls_trust.rs` 与 `tls_interop.rs`）。Linux 也可跑非 Windows 音频部分。
 
 ```powershell
 # 在 Ycall_Server 仓库（feat/tls-server）构建

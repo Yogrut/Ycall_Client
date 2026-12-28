@@ -21,6 +21,26 @@ pub(crate) fn pin(directory: &Path, address: &str, server: &str, save: bool) -> 
     Ok(())
 }
 
+/// Bind an origin to the UUID the user explicitly accepted after a UUID or
+/// fingerprint change. Unlike [`pin`], this may replace an existing mapping;
+/// call it only after explicit confirmation and a valid Welcome. The JSON
+/// format is unchanged. Replacing an existing origin does not grow the map.
+pub(crate) fn pin_after_confirmation(
+    directory: &Path,
+    address: &str,
+    server: &str,
+) -> Result<(), String> {
+    let mut pins = load(directory)?;
+    if pins.get(address).is_some_and(|known| known == server) {
+        return Ok(());
+    }
+    if !pins.contains_key(address) && pins.len() >= 100 {
+        return Err("服务器身份记录已满".into());
+    }
+    pins.insert(address.into(), server.into());
+    write(directory, &pins)
+}
+
 pub(crate) fn load(directory: &Path) -> Result<BTreeMap<String, String>, String> {
     let path = directory.join("server-pins.json");
     let pins = match std::fs::File::open(&path) {

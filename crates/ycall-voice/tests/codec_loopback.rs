@@ -126,8 +126,7 @@ async fn connect_client(port: u16, directory: PathBuf, nickname: &str) -> (Conne
         nickname: nickname.into(),
         ..Default::default()
     };
-    let mut options = bookmark_options(&bookmark, &PLAIN_PROTECTION).unwrap();
-    options.trust_confirm = Some(std::sync::Arc::new(|_| Ok(true)));
+    let options = bookmark_options(&bookmark, &PLAIN_PROTECTION).unwrap();
     let connection = Connection::start_with(directory, options, &PLAIN_PROTECTION).unwrap();
     wait_status(&connection, "welcome", |status| {
         status.phase == "connected" && status.snapshot.is_some()

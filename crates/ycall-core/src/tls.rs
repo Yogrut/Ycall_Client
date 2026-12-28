@@ -51,13 +51,35 @@ pub struct CertInfo {
     pub fingerprint: String,
 }
 
-/// First-use / rotation information shown to the user or returned as an error.
+/// The kind of identity change that requires explicit confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityChangeKind {
+    FingerprintChanged,
+    ServerIdChanged,
+}
+
+/// Why the client is asking the user to confirm a server identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustPromptKind {
+    /// No complete trust record exists yet (only strict mode asks).
+    ConfirmNewServer,
+    /// A stored fingerprint or UUID differs; explicit confirmation is required
+    /// regardless of strict mode or `--trust-fingerprint`.
+    IdentityChange(IdentityChangeKind),
+}
+
+/// First-use / change information shown to the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustPrompt {
+    pub kind: TrustPromptKind,
     pub server_id: String,
     pub fingerprint: String,
-    /// Existing SPKI pins for this UUID (empty for a brand-new server).
+    /// Existing SPKI pins being replaced (change), or already known pins for a
+    /// known UUID on a new origin. Empty for a brand-new server. Always full,
+    /// untruncated fingerprint strings.
     pub previous_fingerprints: Vec<String>,
+    /// Old server UUID when the UUID changed; `None` otherwise.
+    pub old_server_id: Option<String>,
 }
 
 /// A user-facing confirmation callback. It must display at least the
@@ -66,6 +88,12 @@ pub struct TrustPrompt {
 /// independently by `Options::trust_confirm_timeout`; expiry counts as a
 /// decline. A blocking callback is run off the control I/O thread.
 pub type TrustConfirm = Arc<dyn Fn(&TrustPrompt) -> Result<bool, String> + Send + Sync>;
+
+/// Called once after a new server/origin identity was remembered silently
+/// (default first use, or a valid `--trust-fingerprint` preset). Interactive
+/// strict/change confirmations do not emit this notice. The callback must not
+/// block the control worker.
+pub type TrustNotice = Arc<dyn Fn(&CertInfo) + Send + Sync>;
 
 /// Why certificate verification refused a connection. Never contains an
 /// address, PEM, or token; the connection layer renders this as a terminal
@@ -94,7 +122,7 @@ impl TlsFailure {
                 old,
                 new,
             } => format!(
-                "服务器证书指纹已改变：旧 {} / 新 {}（服务器 {server_id}）；已拒绝连接，未自动替换 pin。确认是预期更换后，请显式使用 --reset-pin {server_id} 再重新确认",
+                "服务器证书指纹已改变：旧 {} / 新 {}（服务器 {server_id}）；未自动替换 pin。",
                 display_fingerprints(old),
                 new
             ),
@@ -104,7 +132,7 @@ impl TlsFailure {
                 new_server_id,
                 new,
             } => format!(
-                "服务器 UUID 已改变：旧 {old_server_id}（旧指纹：{}）/ 新 {new_server_id}（新指纹：{new}）；已拒绝连接，未自动替换 pin。确认更换服务器后，请显式使用 --reset-pin {old_server_id} 再重新确认",
+                "服务器 UUID 已改变：旧 {old_server_id}（旧指纹：{}）/ 新 {new_server_id}（新指纹：{new}）；未自动替换 pin。",
                 display_fingerprints(old)
             ),
             Self::Invalid(message) => format!("服务器 TLS 证书无效：{message}"),
@@ -281,8 +309,9 @@ fn save_cert_pins(directory: &Path, pins: &CertPins) -> Result<(), String> {
 }
 
 /// Persist a newly confirmed SPKI for an un-pinned UUID. If the UUID already
-/// has a pin list, the presented fingerprint must already be in it; we never
-/// rewrite or extend a list through a live connection.
+/// has a pin list, the presented fingerprint must already be in it; ordinary
+/// first-use/reconnect never rewrites or extends an existing list. An
+/// explicitly accepted identity change uses [`replace_cert_pin`].
 pub fn remember_cert_pin(
     directory: &Path,
     server_id: &str,
@@ -311,6 +340,29 @@ pub fn remember_cert_pin(
             save_cert_pins(directory, &pins)
         }
     }
+}
+
+/// Replace one UUID's pin list with the explicitly confirmed fingerprint.
+/// Only call after the user accepted a fingerprint/UUID change and a valid
+/// Welcome was received. The JSON schema is unchanged and the write is atomic.
+/// Other UUID records (including the old UUID on a UUID change) are preserved.
+pub fn replace_cert_pin(
+    directory: &Path,
+    server_id: &str,
+    fingerprint: &str,
+) -> Result<(), String> {
+    let server_id = canonical_server_id(server_id)?;
+    if !is_valid_fingerprint(fingerprint) {
+        return Err("服务器证书指纹格式无效".into());
+    }
+    let mut pins = load_cert_pins(directory)?;
+    if !pins.contains_key(&server_id) && pins.len() >= MAX_CERT_PINS_SERVERS {
+        return Err(format!(
+            "服务器证书 pin 记录已满（{MAX_CERT_PINS_SERVERS} 个服务器），无法保存；原文件已保留"
+        ));
+    }
+    pins.insert(server_id, vec![fingerprint.to_owned()]);
+    save_cert_pins(directory, &pins)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -130,6 +130,8 @@ pub fn bookmark_options(
         reset_pin: None,
         trust_confirm: None,
         trust_confirm_timeout: crate::DEFAULT_TRUST_CONFIRM_TIMEOUT,
+        confirm_new_servers: false,
+        trust_notice: None,
     })
 }
 

@@ -12,7 +12,9 @@ pub mod settings;
 pub mod tls;
 
 pub use command::Command;
-pub use connection::{Connection, Options, Status, is_loopback_origin, origin};
+pub use connection::{
+    Connection, ConnectionEvent, Options, ServerIdentityChange, Status, is_loopback_origin, origin,
+};
 pub use identity::Identity;
 pub use models::{
     Access, Channel, ChannelAccess, ChannelKind, Member, Permissions, ServerInfo, Snapshot,
@@ -23,4 +25,7 @@ pub use reconnect::{ReconnectPolicy, ReconnectStatus};
 pub use settings::{
     Bookmark, bookmark_id, bookmark_options, credentials, load_bookmarks, save_bookmark,
 };
-pub use tls::{DEFAULT_TRUST_CONFIRM_TIMEOUT, TrustConfirm, TrustPrompt};
+pub use tls::{
+    DEFAULT_TRUST_CONFIRM_TIMEOUT, IdentityChangeKind, TrustConfirm, TrustNotice, TrustPrompt,
+    TrustPromptKind,
+};

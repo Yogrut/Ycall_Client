@@ -423,11 +423,7 @@ async fn connect_client_policy(
         nickname: nickname.into(),
         ..Default::default()
     };
-    let mut options = bookmark_options(&bookmark, platform()).unwrap();
-    // Ignored voice/reconnect integration harness: first-use TOFU confirmation
-    // is exercised by the dedicated ycall-core TLS tests; here auto-confirm the
-    // real feat/tls-server certificate so reconnect/voice behavior can run.
-    options.trust_confirm = Some(Arc::new(|_| Ok(true)));
+    let options = bookmark_options(&bookmark, platform()).unwrap();
     let connection = Arc::new(
         Connection::start_with_policy(directory, options, &PLAIN_PROTECTION, policy).unwrap(),
     );

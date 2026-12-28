@@ -6,7 +6,10 @@ use crate::identity::Identity;
 use crate::models::{Snapshot, TextMessage, VoiceEndpoint};
 use crate::protection::KeyProtection;
 use crate::reconnect::{ReconnectPolicy, ReconnectStatus};
-use crate::tls::{self, TlsFailure, TlsObservation, TrustConfirm, TrustPrompt};
+use crate::tls::{
+    self, IdentityChangeKind, TlsFailure, TlsObservation, TrustConfirm, TrustNotice, TrustPrompt,
+    TrustPromptKind,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -18,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
@@ -44,11 +47,19 @@ pub struct Options {
     /// connecting. Only this local command can trigger a new TOFU for a UUID.
     pub reset_pin: Option<String>,
     /// Interactive first-use confirmation callback (`--trust-fingerprint` is
-    /// the non-interactive alternative). Without either, first use fails.
+    /// the non-interactive alternative). Used for strict first use (for
+    /// example `--confirm-new-servers`) and for every fingerprint/UUID change.
+    /// Default first use is silent and does not call it. Missing callback fails
+    /// closed for strict/change cases.
     pub trust_confirm: Option<TrustConfirm>,
     /// Independent wait budget for `trust_confirm` (default 120 s). Expiry is
     /// treated as a decline; it is never charged to connect/handshake budgets.
     pub trust_confirm_timeout: Duration,
+    /// Strict TOFU: require explicit confirmation for a first-use/new-origin
+    /// identity instead of silently remembering it.
+    pub confirm_new_servers: bool,
+    /// Optional notice fired once after silently recording a new identity.
+    pub trust_notice: Option<TrustNotice>,
 }
 impl Options {
     pub fn with_allow_insecure(mut self, allow: bool) -> Self {
@@ -73,6 +84,16 @@ impl Options {
 
     pub fn with_trust_confirm_timeout(mut self, timeout: Duration) -> Self {
         self.trust_confirm_timeout = timeout;
+        self
+    }
+
+    pub fn with_confirm_new_servers(mut self, confirm: bool) -> Self {
+        self.confirm_new_servers = confirm;
+        self
+    }
+
+    pub fn with_trust_notice(mut self, notice: TrustNotice) -> Self {
+        self.trust_notice = Some(notice);
         self
     }
 }
@@ -133,10 +154,33 @@ impl Default for Status {
         }
     }
 }
+
+/// Full old/new identity at a pin/UUID mismatch. Fingerprints are never
+/// truncated and the payload never contains an address or port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerIdentityChange {
+    pub kind: IdentityChangeKind,
+    pub old_server_id: String,
+    pub old_fingerprints: Vec<String>,
+    pub new_server_id: String,
+    pub new_fingerprint: String,
+}
+
+/// Events for UI consumers. Auto-reconnect identity changes are background
+/// failures that cannot prompt, so they are emitted as events instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectionEvent {
+    /// Automatic reconnect saw a fingerprint/UUID change, terminated without
+    /// accepting it, and left every pin record untouched.
+    ServerIdentityChanged(ServerIdentityChange),
+}
+
 pub struct Connection {
     state: Arc<Mutex<Status>>,
     cancel: CancellationToken,
     commands: mpsc::Sender<Value>,
+    events: broadcast::Sender<ConnectionEvent>,
 }
 fn edit(state: &Mutex<Status>, action: impl FnOnce(&mut Status)) {
     let mut status = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -345,10 +389,139 @@ async fn confirm_trust(
             "确认服务器证书指纹失败：确认输入意外结束",
         )),
         Err(_) => Err(RunError::terminal(format!(
-            "等待确认服务器证书指纹超时（{}）；已取消连接，未登录、未发送登录信息，也未保存 pin；请重新运行以重新发起",
+            "等待确认服务器证书指纹超时（{}）；已取消连接，未登录、未发送登录信息、未保存 pin、未修改记录；请重新运行以重新发起",
             describe_wait(wait)
         ))),
     }
+}
+
+/// Close the short-lived identity probe before a human is asked. The probe has
+/// never sent Auth and must not stay open through the confirmation window: the
+/// server may close an unauthenticated connection after its bounded pre-Auth
+/// wait. The callback itself runs on a separate thread.
+async fn confirm_after_closing_probe(
+    mut socket: Socket,
+    confirm: &TrustConfirm,
+    prompt: TrustPrompt,
+    state: &Arc<Mutex<Status>>,
+    wait: Duration,
+    status_message: String,
+) -> Result<bool, RunError> {
+    let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
+    drop(socket);
+    edit(state, |status| status.message = status_message);
+    confirm_trust(confirm, prompt, wait).await
+}
+
+fn event_from_failure(failure: &TlsFailure) -> Option<ConnectionEvent> {
+    match failure {
+        TlsFailure::FingerprintChanged {
+            server_id,
+            old,
+            new,
+        } => Some(ConnectionEvent::ServerIdentityChanged(
+            ServerIdentityChange {
+                kind: IdentityChangeKind::FingerprintChanged,
+                old_server_id: server_id.clone(),
+                old_fingerprints: old.clone(),
+                new_server_id: server_id.clone(),
+                new_fingerprint: new.clone(),
+            },
+        )),
+        TlsFailure::ServerIdChanged {
+            old_server_id,
+            old,
+            new_server_id,
+            new,
+        } => Some(ConnectionEvent::ServerIdentityChanged(
+            ServerIdentityChange {
+                kind: IdentityChangeKind::ServerIdChanged,
+                old_server_id: old_server_id.clone(),
+                old_fingerprints: old.clone(),
+                new_server_id: new_server_id.clone(),
+                new_fingerprint: new.clone(),
+            },
+        )),
+        TlsFailure::Invalid(_) => None,
+    }
+}
+
+fn is_identity_change(failure: &TlsFailure) -> bool {
+    matches!(
+        failure,
+        TlsFailure::FingerprintChanged { .. } | TlsFailure::ServerIdChanged { .. }
+    )
+}
+
+fn emit_identity_change(events: &broadcast::Sender<ConnectionEvent>, failure: &TlsFailure) -> bool {
+    let event = event_from_failure(failure);
+    let changed = event.is_some();
+    if let Some(event) = event {
+        let _ = events.send(event);
+    }
+    changed
+}
+
+fn prompt_for_change(failure: &TlsFailure) -> Option<TrustPrompt> {
+    match failure {
+        TlsFailure::FingerprintChanged {
+            server_id,
+            old,
+            new,
+        } => Some(TrustPrompt {
+            kind: TrustPromptKind::IdentityChange(IdentityChangeKind::FingerprintChanged),
+            server_id: server_id.clone(),
+            fingerprint: new.clone(),
+            previous_fingerprints: old.clone(),
+            old_server_id: None,
+        }),
+        TlsFailure::ServerIdChanged {
+            old_server_id,
+            old,
+            new_server_id,
+            new,
+        } => Some(TrustPrompt {
+            kind: TrustPromptKind::IdentityChange(IdentityChangeKind::ServerIdChanged),
+            server_id: new_server_id.clone(),
+            fingerprint: new.clone(),
+            previous_fingerprints: old.clone(),
+            old_server_id: Some(old_server_id.clone()),
+        }),
+        TlsFailure::Invalid(_) => None,
+    }
+}
+
+/// Compare the presented certificate against records loaded before this
+/// attempt. This mirrors `PinVerifier` for the un-pinned change probe: the
+/// verifier cannot enforce pins there because it must be able to read the new
+/// certificate, so the connection layer classifies the result before any Auth.
+fn classify_identity_change(
+    expected_origin_uuid: Option<&str>,
+    cert_pins: &BTreeMap<String, Vec<String>>,
+    server: &str,
+    cert: &tls::CertInfo,
+) -> Option<TlsFailure> {
+    if let Some(expected) = expected_origin_uuid
+        && expected != server
+    {
+        return Some(TlsFailure::ServerIdChanged {
+            old_server_id: expected.to_owned(),
+            old: cert_pins.get(expected).cloned().unwrap_or_default(),
+            new_server_id: server.to_owned(),
+            new: cert.fingerprint.clone(),
+        });
+    }
+    if let Some(old) = cert_pins.get(server)
+        && !old.is_empty()
+        && !old.iter().any(|value| value == &cert.fingerprint)
+    {
+        return Some(TlsFailure::FingerprintChanged {
+            server_id: server.to_owned(),
+            old: old.clone(),
+            new: cert.fingerprint.clone(),
+        });
+    }
+    None
 }
 
 /// A classified control-attempt failure.
@@ -495,6 +668,7 @@ struct Attempt<'a> {
     generation: &'a mut u64,
     resume: &'a mut ResumeChannel,
     policy: &'a ReconnectPolicy,
+    events: &'a broadcast::Sender<ConnectionEvent>,
     reconnecting: bool,
     budget: Option<Duration>,
 }
@@ -530,38 +704,56 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
     let handshake_timeout = ctx.budget.map_or(HANDSHAKE_TIMEOUT, |budget| {
         budget.clamp(HANDSHAKE_TIMEOUT / 100, HANDSHAKE_TIMEOUT)
     });
-    // Interactive first use is deliberately two-phase. The probe connection
-    // only obtains the Challenge + certificate identity and is closed before
-    // the user is prompted; a confirmed fingerprint is then pinned, in memory
-    // only, for the formal connection. This keeps the server's short pre-Auth
-    // wait from expiring while a human reads the fingerprint, and the formal
-    // handshake cannot be swapped to a different certificate.
+    let disk_cert_pins = if insecure {
+        BTreeMap::new()
+    } else {
+        tls::load_cert_pins(directory).map_err(RunError::terminal)?
+    };
+    let origin_pins = if insecure {
+        BTreeMap::new()
+    } else {
+        crate::pins::load(directory).map_err(RunError::terminal)?
+    };
+    let expected_origin_uuid = if insecure {
+        None
+    } else {
+        origin_pins.get(address).cloned()
+    };
+    // Default first use is one-phase, silent TOFU. Strict first use and every
+    // change confirmation remain two-phase: the probe is closed before asking,
+    // and the formal connection is pinned to the confirmed (UUID, fingerprint).
+    // Manual changes first keep strict pin verification; only after a pin
+    // mismatch is detected do we open an un-pinned probe to read the new
+    // certificate, then close it before warning. Auto-reconnect never prompts.
     let mut confirmed_trust: Option<(String, String)> = None;
+    let mut awaiting_change_probe = false;
+    let mut accepted_change = false;
+    let mut silent_remember = false;
     let (mut socket, server, nonce, reconnect_supported, tls_cert) = loop {
         let observation = if insecure {
             None
         } else {
             Some(Arc::new(Mutex::new(TlsObservation::default())))
         };
-        let (cert_pins, expected_uuid, connector) = if insecure {
-            (BTreeMap::new(), None, Some(Connector::Plain))
+        let connector = if insecure {
+            Some(Connector::Plain)
         } else {
             let observation = observation.clone().expect("TLS observation created");
-            let (cert_pins, expected_uuid) =
-                if let Some((server_id, fingerprint)) = &confirmed_trust {
-                    (
-                        BTreeMap::from([(server_id.clone(), vec![fingerprint.clone()])]),
-                        Some(server_id.clone()),
-                    )
-                } else {
-                    let cert_pins = tls::load_cert_pins(directory).map_err(RunError::terminal)?;
-                    let origin_pins = crate::pins::load(directory).map_err(RunError::terminal)?;
-                    (cert_pins, origin_pins.get(address).cloned())
-                };
-            let config =
-                tls::client_config(cert_pins.clone(), expected_uuid.as_deref(), observation)
-                    .map_err(RunError::terminal)?;
-            (cert_pins, expected_uuid, Some(Connector::Rustls(config)))
+            let (pins, expected) = if let Some((server_id, fingerprint)) = &confirmed_trust {
+                (
+                    BTreeMap::from([(server_id.clone(), vec![fingerprint.clone()])]),
+                    Some(server_id.clone()),
+                )
+            } else if awaiting_change_probe {
+                // The probe has no pins on purpose: it only reads the presented
+                // certificate and Challenge. It never sends Auth.
+                (BTreeMap::new(), None)
+            } else {
+                (disk_cert_pins.clone(), expected_origin_uuid.clone())
+            };
+            let tls_config = tls::client_config(pins, expected.as_deref(), observation)
+                .map_err(RunError::terminal)?;
+            Some(Connector::Rustls(tls_config))
         };
         let connect_result = timeout(
             connect_timeout,
@@ -573,10 +765,43 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
             Ok(value) => value,
             Err(error) => {
                 if let Some(observation) = &observation {
-                    let observation = observation
+                    let failure = observation
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(failure) = &observation.failure {
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .failure
+                        .clone();
+                    if let Some(failure) = failure {
+                        if reconnecting {
+                            let changed = emit_identity_change(ctx.events, &failure);
+                            return Err(RunError::terminal(if changed {
+                                format!(
+                                    "自动重连已终止，未自动接受变更、未修改记录：{} 请手动重新连接并按警告确认。",
+                                    failure.message()
+                                )
+                            } else {
+                                failure.message()
+                            }));
+                        }
+                        if confirmed_trust.is_some() {
+                            return Err(RunError::terminal(if is_identity_change(&failure) {
+                                format!(
+                                    "确认后建立正式连接时服务器身份再次变化，未发送登录信息、未更新记录：{}",
+                                    failure.message()
+                                )
+                            } else {
+                                failure.message()
+                            }));
+                        }
+                        if !awaiting_change_probe && is_identity_change(&failure) {
+                            awaiting_change_probe = true;
+                            edit(state, |status| {
+                                status.message = format!(
+                                    "检测到服务器身份变化，正在重新获取证书以供确认：{}",
+                                    failure.message()
+                                );
+                            });
+                            continue;
+                        }
                         return Err(RunError::terminal(failure.message()));
                     }
                 }
@@ -635,11 +860,16 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
                 .clone()
                 .ok_or_else(|| RunError::terminal("TLS 服务器证书信息缺失"))?;
             if cert.server_id != server {
-                let old = expected_uuid
+                let old = confirmed_trust
                     .as_ref()
-                    .and_then(|expected| cert_pins.get(expected))
-                    .or_else(|| cert_pins.get(&server))
-                    .cloned()
+                    .map(|(_, fingerprint)| vec![fingerprint.clone()])
+                    .or_else(|| {
+                        expected_origin_uuid
+                            .as_ref()
+                            .and_then(|expected| disk_cert_pins.get(expected))
+                            .cloned()
+                    })
+                    .or_else(|| disk_cert_pins.get(&server).cloned())
                     .unwrap_or_default();
                 return Err(RunError::terminal(format!(
                     "服务器证书 SAN UUID 与 Challenge 不一致：证书 {}（新指纹：{}）/ 挑战 {}；旧指纹：{}；已拒绝连接，未自动替换 pin。",
@@ -653,93 +883,132 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
                     }
                 )));
             }
-            if let Some(expected) = &expected_uuid
-                && expected != &server
-            {
-                let old = cert_pins.get(expected).cloned().unwrap_or_default();
-                return Err(RunError::terminal(
-                    TlsFailure::ServerIdChanged {
-                        old_server_id: expected.clone(),
-                        old,
-                        new_server_id: server.clone(),
-                        new: cert.fingerprint.clone(),
-                    }
-                    .message(),
-                ));
-            }
-            let trusted_by_confirmation = confirmed_trust.is_some();
-            let stored_fps = cert_pins.get(&server).cloned().unwrap_or_default();
-            let needs_confirmation =
-                !trusted_by_confirmation && (expected_uuid.is_none() || stored_fps.is_empty());
-            let preset = if trusted_by_confirmation {
-                None
+            if confirmed_trust.is_some() {
+                // Formal connection after explicit confirmation: the verifier
+                // was pinned to the accepted identity, and the challenge UUID
+                // was checked against the certificate above.
+                tls_cert = Some(cert);
             } else {
-                options.trust_fingerprint.as_deref()
-            };
-            let mut preset_ok = false;
-            if let Some(preset) = preset {
-                if preset != cert.fingerprint {
-                    return Err(RunError::terminal(format!(
-                        "--trust-fingerprint 不匹配：期望 {preset}，服务器 {server} 的证书指纹为 {}；已拒绝连接，未发送认证",
-                        cert.fingerprint
-                    )));
-                }
-                preset_ok = true;
-            }
-            if needs_confirmation {
+                let change = classify_identity_change(
+                    expected_origin_uuid.as_deref(),
+                    &disk_cert_pins,
+                    &server,
+                    &cert,
+                );
                 if reconnecting {
-                    return Err(RunError::terminal(format!(
-                        "重连时服务器证书指纹尚未确认（{}，{server}）；已终止，不自动重试，也不弹确认",
-                        cert.fingerprint
-                    )));
-                }
-                if !preset_ok {
-                    let prompt = TrustPrompt {
-                        server_id: server.clone(),
-                        fingerprint: cert.fingerprint.clone(),
-                        previous_fingerprints: stored_fps.clone(),
-                    };
+                    if let Some(failure) = &change {
+                        let _ = emit_identity_change(ctx.events, failure);
+                        return Err(RunError::terminal(format!(
+                            "自动重连已终止，未自动接受变更、未修改记录：{} 请手动重新连接并按警告确认。",
+                            failure.message()
+                        )));
+                    }
+                } else if let Some(failure) = &change {
+                    awaiting_change_probe = false;
+                    let prompt = prompt_for_change(failure)
+                        .ok_or_else(|| RunError::terminal(failure.message()))?;
                     match &options.trust_confirm {
                         Some(confirm) => {
-                            // Close the probe before waiting. The server could
-                            // otherwise close this still-unauthenticated socket
-                            // after its pre-Auth read timeout, and keeping a
-                            // half-open connection through a 120 s human wait
-                            // serves no purpose.
-                            let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
-                            drop(socket);
-                            edit(state, |status| {
-                                status.message = format!(
-                                    "等待确认服务器证书指纹：{}（确认前不会登录，等待不计入连接超时）",
+                            let accepted = confirm_after_closing_probe(
+                                socket,
+                                confirm,
+                                prompt,
+                                state,
+                                options.trust_confirm_timeout,
+                                format!(
+                                    "等待确认服务器身份变化：{}（确认前不会登录，等待不计入连接超时）",
                                     cert.fingerprint
-                                );
-                            });
-                            let accepted =
-                                confirm_trust(confirm, prompt, options.trust_confirm_timeout)
-                                    .await?;
+                                ),
+                            )
+                            .await?;
                             if !accepted {
                                 return Err(RunError::terminal(format!(
-                                    "未确认服务器证书指纹（{}），已取消连接；未登录、未发送登录信息，也未保存 pin",
+                                    "未确认服务器身份变化（新指纹：{}），已取消连接；未登录、未发送登录信息、未保存 pin、未修改记录",
                                     cert.fingerprint
                                 )));
                             }
                             confirmed_trust = Some((server.clone(), cert.fingerprint.clone()));
+                            accepted_change = true;
                             edit(state, |status| {
                                 status.message =
-                                    "已确认服务器证书指纹，正在建立正式连接并登录".into();
+                                    "已确认服务器身份变化，正在用新指纹建立正式连接并登录".into();
                             });
                             continue;
                         }
                         None => {
                             return Err(RunError::terminal(format!(
-                                "首次连接需要确认服务器证书指纹：{}（服务器 {server}）；请交互确认，或使用 --trust-fingerprint 预置；未登录、未发送登录信息",
+                                "服务器身份已改变（新指纹：{}）；需要明确确认，但当前客户端未提供确认回调；已拒绝连接，未登录、未发送登录信息、未修改 pin 记录",
                                 cert.fingerprint
                             )));
                         }
                     }
                 }
+                awaiting_change_probe = false;
+                let stored_fps = disk_cert_pins.get(&server).cloned().unwrap_or_default();
+                let needs_new_trust = expected_origin_uuid.is_none() || stored_fps.is_empty();
+                if let Some(preset) = options.trust_fingerprint.as_deref()
+                    && preset != cert.fingerprint
+                {
+                    return Err(RunError::terminal(format!(
+                        "--trust-fingerprint 不匹配：期望 {preset}，服务器 {server} 的证书指纹为 {}；已拒绝连接，未发送认证",
+                        cert.fingerprint
+                    )));
+                }
+                if needs_new_trust {
+                    if reconnecting {
+                        return Err(RunError::terminal(format!(
+                            "重连时服务器证书指纹尚未确认（{}，{server}）；已终止，不自动重试，也不弹确认",
+                            cert.fingerprint
+                        )));
+                    }
+                    if options.confirm_new_servers && options.trust_fingerprint.is_none() {
+                        let prompt = TrustPrompt {
+                            kind: TrustPromptKind::ConfirmNewServer,
+                            server_id: server.clone(),
+                            fingerprint: cert.fingerprint.clone(),
+                            previous_fingerprints: stored_fps.clone(),
+                            old_server_id: None,
+                        };
+                        match &options.trust_confirm {
+                            Some(confirm) => {
+                                let accepted = confirm_after_closing_probe(
+                                    socket,
+                                    confirm,
+                                    prompt,
+                                    state,
+                                    options.trust_confirm_timeout,
+                                    format!(
+                                        "等待确认服务器证书指纹：{}（确认前不会登录，等待不计入连接超时）",
+                                        cert.fingerprint
+                                    ),
+                                )
+                                .await?;
+                                if !accepted {
+                                    return Err(RunError::terminal(format!(
+                                        "未确认服务器证书指纹（{}），已取消连接；未登录、未发送登录信息，也未保存 pin",
+                                        cert.fingerprint
+                                    )));
+                                }
+                                confirmed_trust = Some((server.clone(), cert.fingerprint.clone()));
+                                edit(state, |status| {
+                                    status.message =
+                                        "已确认服务器证书指纹，正在建立正式连接并登录".into();
+                                });
+                                continue;
+                            }
+                            None => {
+                                return Err(RunError::terminal(format!(
+                                    "首次连接需要确认服务器证书指纹：{}（服务器 {server}）；请交互确认，或使用 --trust-fingerprint 预置；未登录、未发送登录信息",
+                                    cert.fingerprint
+                                )));
+                            }
+                        }
+                    } else {
+                        silent_remember = true;
+                    }
+                }
+                tls_cert = Some(cert);
             }
-            tls_cert = Some(cert);
         }
         break (socket, server, nonce, reconnect_supported, tls_cert);
     };
@@ -777,14 +1046,31 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
         }
         let snapshot =
             parse_snapshot(&welcome["snapshot"], &identity.uid).map_err(RunError::terminal)?;
-        // First-use/reset pins are only persisted after explicit confirmation
-        // (or preset) AND a valid Welcome; reconnect with existing pins is a
-        // no-op that keeps both pin files byte-for-byte unchanged.
-        if let Some(cert) = &tls_cert {
-            tls::remember_cert_pin(directory, &server, &cert.fingerprint)
+        // New pins are only persisted after a valid Welcome. An accepted
+        // change uses the explicit replacement path and writes the certificate
+        // pin before rebinding the origin. Ordinary reconnect with existing
+        // pins stays a byte-for-byte no-op.
+        if accepted_change {
+            let cert = tls_cert
+                .as_ref()
+                .ok_or_else(|| RunError::terminal("TLS 服务器证书信息缺失"))?;
+            tls::replace_cert_pin(directory, &server, &cert.fingerprint)
                 .map_err(RunError::terminal)?;
+            crate::pins::pin_after_confirmation(directory, address, &server)
+                .map_err(RunError::terminal)?;
+        } else {
+            if let Some(cert) = &tls_cert {
+                tls::remember_cert_pin(directory, &server, &cert.fingerprint)
+                    .map_err(RunError::terminal)?;
+            }
+            crate::pins::pin(directory, address, &server, true).map_err(RunError::terminal)?;
+            if silent_remember
+                && let Some(notice) = &options.trust_notice
+                && let Some(cert) = &tls_cert
+            {
+                notice(cert);
+            }
         }
-        crate::pins::pin(directory, address, &server, true).map_err(RunError::terminal)?;
         Ok::<(Snapshot, String, bool), RunError>((snapshot, server, send_reconnect))
     };
     let (snapshot, server, takeover) = timeout(handshake_timeout, handshake)
@@ -1030,15 +1316,21 @@ fn set_reconnecting_status(
     });
 }
 
+struct WorkerShared {
+    state: Arc<Mutex<Status>>,
+    events: broadcast::Sender<ConnectionEvent>,
+}
+
 async fn supervisor(
     directory: PathBuf,
     options: Options,
-    state: Arc<Mutex<Status>>,
+    shared: WorkerShared,
     stop: CancellationToken,
     mut commands: mpsc::Receiver<Value>,
     protection: &'static dyn KeyProtection,
     policy: ReconnectPolicy,
 ) -> Result<(), String> {
+    let WorkerShared { state, events } = shared;
     if let Err(error) = policy.validate() {
         return Err(format!("重连参数无效：{error}"));
     }
@@ -1095,6 +1387,7 @@ async fn supervisor(
             generation: &mut generation,
             resume: &mut resume,
             policy: &policy,
+            events: &events,
             reconnecting: reconnect_started.is_some(),
             budget,
         };
@@ -1174,7 +1467,12 @@ impl Connection {
         let state = Arc::new(Mutex::new(Status::default()));
         let cancel = CancellationToken::new();
         let (commands, receiver) = mpsc::channel(8);
+        let (events, _) = broadcast::channel(32);
         let worker_state = state.clone();
+        let worker_shared = WorkerShared {
+            state: state.clone(),
+            events: events.clone(),
+        };
         let stop = cancel.clone();
         thread::Builder::new()
             .name("ycall-control".into())
@@ -1182,7 +1480,7 @@ impl Connection {
                 let result = run_worker(
                     directory,
                     options,
-                    &worker_state,
+                    worker_shared,
                     stop,
                     receiver,
                     protection,
@@ -1201,7 +1499,16 @@ impl Connection {
             state,
             cancel,
             commands,
+            events,
         })
+    }
+
+    /// Subscribe to background connection events. Auto-reconnect identity
+    /// changes are delivered here; manual changes use the confirmation
+    /// callback instead. Use `try_recv` from a UI polling loop or `recv` from
+    /// an async task. Events carry full UUID/fingerprint values and no address.
+    pub fn subscribe(&self) -> broadcast::Receiver<ConnectionEvent> {
+        self.events.subscribe()
     }
 
     pub fn status_since(&self, revision: u64) -> Option<Status> {
@@ -1237,7 +1544,7 @@ impl Drop for Connection {
 fn run_worker(
     directory: PathBuf,
     options: Options,
-    state: &Arc<Mutex<Status>>,
+    shared: WorkerShared,
     stop: CancellationToken,
     receiver: mpsc::Receiver<Value>,
     protection: &'static dyn KeyProtection,
@@ -1249,13 +1556,7 @@ fn run_worker(
         .build()
         .map_err(|error| error.to_string())?;
     let result = runtime.block_on(supervisor(
-        directory,
-        options,
-        state.clone(),
-        stop,
-        receiver,
-        protection,
-        policy,
+        directory, options, shared, stop, receiver, protection, policy,
     ));
     // An OS DNS lookup can outlive cancellation. Bound shutdown on the worker.
     runtime.shutdown_timeout(Duration::from_millis(100));
@@ -1516,6 +1817,8 @@ mod tests {
             reset_pin: None,
             trust_confirm: None,
             trust_confirm_timeout: tls::DEFAULT_TRUST_CONFIRM_TIMEOUT,
+            confirm_new_servers: false,
+            trust_notice: None,
         };
         let snapshot = parse_snapshot(&valid_snapshot(), &uid()).unwrap();
         update_resume(&mut resume, &options, &snapshot, &uid());

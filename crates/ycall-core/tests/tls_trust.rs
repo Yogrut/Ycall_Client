@@ -16,11 +16,12 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
 use ycall_core::tls::{
     self, CertPins, PinVerifier, TlsFailure, TlsObservation, TrustPrompt, client_config,
-    is_valid_fingerprint, load_cert_pins, remember_cert_pin, reset_pin, server_cert_info,
+    is_valid_fingerprint, load_cert_pins, remember_cert_pin, replace_cert_pin, reset_pin,
+    server_cert_info,
 };
 use ycall_core::{
-    Bookmark, Connection, Identity, KeyProtection, ReconnectPolicy, bookmark_options, origin,
-    platform,
+    Bookmark, Connection, Identity, IdentityChangeKind, KeyProtection, ReconnectPolicy,
+    TrustPromptKind, bookmark_options, origin, platform,
 };
 
 struct PlainProtection;
@@ -320,6 +321,29 @@ fn reset_removes_only_the_explicit_uuid_and_its_origin_entries() {
     assert_eq!(std::fs::read(tls::cert_pins_path(dir)).unwrap(), cert_bytes);
 }
 
+#[test]
+fn replace_cert_pin_replaces_only_the_confirmed_uuid_and_keeps_other_records() {
+    let temp = TempDir::new("replace-pin");
+    let dir = temp.path();
+    let uuid_a = server_id(1);
+    let uuid_b = server_id(2);
+    let old = cert_for(1);
+    let new = cert_for(1);
+    let other = cert_for(2);
+    assert_ne!(old.fingerprint, new.fingerprint);
+    remember_cert_pin(dir, &uuid_a, &old.fingerprint).unwrap();
+    remember_cert_pin(dir, &uuid_b, &other.fingerprint).unwrap();
+
+    replace_cert_pin(dir, &uuid_a, &new.fingerprint).unwrap();
+    let pins = load_cert_pins(dir).unwrap();
+    assert_eq!(pins.get(&uuid_a), Some(&vec![new.fingerprint.clone()]));
+    assert_eq!(
+        pins.get(&uuid_b),
+        Some(&vec![other.fingerprint.clone()]),
+        "other UUID records must be preserved"
+    );
+}
+
 fn policy_options(address: &str) -> ycall_core::Options {
     let bookmark = Bookmark {
         address: address.into(),
@@ -461,6 +485,8 @@ struct CaptureServer {
     records: Arc<Mutex<Vec<serde_json::Value>>>,
     resumed: Arc<Mutex<Vec<bool>>>,
     connections: Arc<AtomicUsize>,
+    ws_established: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for CaptureServer {
@@ -506,9 +532,13 @@ async fn capture_server_sequence(
     let records = Arc::new(Mutex::new(Vec::new()));
     let resumed = Arc::new(Mutex::new(Vec::new()));
     let connections = Arc::new(AtomicUsize::new(0));
+    let ws_established = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
     let task_records = records.clone();
     let task_resumed = resumed.clone();
     let task_connections = connections.clone();
+    let task_ws_established = ws_established.clone();
+    let task_closed = closed.clone();
     let task = tokio::spawn(async move {
         use futures_util::{SinkExt, StreamExt};
         loop {
@@ -519,6 +549,8 @@ async fn capture_server_sequence(
             let acceptor = acceptors[index.min(acceptors.len() - 1)].clone();
             let records = task_records.clone();
             let resumed = task_resumed.clone();
+            let ws_established = task_ws_established.clone();
+            let closed = task_closed.clone();
             let challenge_server = challenge_server.clone();
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(stream).await else {
@@ -530,6 +562,7 @@ async fn capture_server_sequence(
                 let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
                     return;
                 };
+                ws_established.fetch_add(1, Ordering::SeqCst);
                 let nonce = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
                 let challenge = serde_json::json!({
                     "type": "challenge",
@@ -545,6 +578,7 @@ async fn capture_server_sequence(
                     .await
                     .is_err()
                 {
+                    closed.fetch_add(1, Ordering::SeqCst);
                     return;
                 }
                 while let Some(Ok(message)) = ws.next().await {
@@ -570,6 +604,7 @@ async fn capture_server_sequence(
                         _ => {}
                     }
                 }
+                closed.fetch_add(1, Ordering::SeqCst);
             });
         }
     });
@@ -578,6 +613,8 @@ async fn capture_server_sequence(
         records,
         resumed,
         connections,
+        ws_established,
+        closed,
         task,
     }
 }
@@ -611,8 +648,95 @@ async fn wait_until(
     }
 }
 
+/// Wait until every WebSocket the server accepted has also observed closure.
+/// This is how tests prove an unauthenticated probe was closed before the
+/// confirmation callback was asked to decide.
+async fn wait_for_all_ws_closed(server: &CaptureServer) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let established = server.ws_established.load(Ordering::SeqCst);
+        let closed = server.closed.load(Ordering::SeqCst);
+        if established > 0 && closed == established {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server-side WebSocket did not close before confirmation (established={established}, closed={closed})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn seed_pins(dir: &Path, origin: &str, server_id: &str, fingerprints: &[String]) {
+    std::fs::create_dir_all(dir).unwrap();
+    let origins = BTreeMap::from([(origin.to_owned(), server_id.to_owned())]);
+    std::fs::write(
+        dir.join("server-pins.json"),
+        serde_json::to_vec(&origins).unwrap(),
+    )
+    .unwrap();
+    let mut certs = load_cert_pins(dir).unwrap();
+    certs.insert(server_id.to_owned(), fingerprints.to_vec());
+    std::fs::write(
+        tls::cert_pins_path(dir),
+        serde_json::to_vec(&certs).unwrap(),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
-async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
+async fn default_first_use_is_silent_and_sends_auth_without_prompt() {
+    let uuid = server_id(5);
+    let cert = cert_for(5);
+    let server = capture_server(cert.clone(), uuid.clone(), &[&rustls::version::TLS13]).await;
+    let temp = TempDir::new("silent");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_for_cb = prompts.clone();
+    let notices = Arc::new(AtomicUsize::new(0));
+    let notices_for_cb = notices.clone();
+    let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
+        .unwrap()
+        .with_trust_confirm(Arc::new(move |_| {
+            prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }))
+        .with_trust_notice(Arc::new(move |_| {
+            notices_for_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, ReconnectPolicy::default())
+            .unwrap();
+    let status = wait_until(&connection, Duration::from_secs(5), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert!(
+        status.message.contains("capture done"),
+        "{}",
+        status.message
+    );
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        0,
+        "default TOFU must not prompt"
+    );
+    assert_eq!(
+        notices.load(Ordering::SeqCst),
+        0,
+        "no notice before a valid Welcome has saved pins"
+    );
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(server.ws_established.load(Ordering::SeqCst), 1);
+    let auths = server.auth_messages();
+    assert_eq!(auths.len(), 1, "default first use must proceed to Auth");
+    assert_eq!(auths[0]["type"], "auth");
+    assert!(!dir.join("server-certs.json").exists());
+}
+
+#[tokio::test]
+async fn strict_new_server_prompt_blocks_auth_until_confirmation_or_decline() {
     let uuid = server_id(1);
     let cert = cert_for(1);
     let server = capture_server(cert.clone(), uuid.clone(), &[&rustls::version::TLS13]).await;
@@ -626,10 +750,12 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
     let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
     let decision_rx = Mutex::new(decision_rx);
-    let options = options.with_trust_confirm(Arc::new(move |prompt| {
-        prompt_tx.send(prompt.clone()).unwrap();
-        Ok(decision_rx.lock().unwrap().recv().unwrap())
-    }));
+    let options = options
+        .with_confirm_new_servers(true)
+        .with_trust_confirm(Arc::new(move |prompt| {
+            prompt_tx.send(prompt.clone()).unwrap();
+            Ok(decision_rx.lock().unwrap().recv().unwrap())
+        }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, ReconnectPolicy::default())
             .unwrap();
@@ -639,11 +765,20 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
         .unwrap();
     assert_eq!(prompt.server_id, uuid);
     assert_eq!(prompt.fingerprint, cert.fingerprint);
+    assert_eq!(prompt.kind, TrustPromptKind::ConfirmNewServer);
+    assert_eq!(prompt.old_server_id, None);
     assert!(prompt.previous_fingerprints.is_empty());
+    wait_for_all_ws_closed(&server).await;
     assert_eq!(
         server.connections.load(Ordering::SeqCst),
         1,
         "the fingerprint probe must be the only connection while the prompt is open"
+    );
+    assert_eq!(server.ws_established.load(Ordering::SeqCst), 1);
+    assert_eq!(server.closed.load(Ordering::SeqCst), 1);
+    assert!(
+        server.records.lock().unwrap().is_empty(),
+        "the probe must send no text frames at all before confirmation"
     );
     assert!(
         server.auth_messages().is_empty(),
@@ -670,6 +805,7 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
     let decision_rx = Mutex::new(decision_rx);
     let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
         .unwrap()
+        .with_confirm_new_servers(true)
         .with_trust_confirm(Arc::new(move |prompt| {
             prompt_tx.send(prompt.clone()).unwrap();
             Ok(decision_rx.lock().unwrap().recv().unwrap())
@@ -685,7 +821,10 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
         server.auth_messages().is_empty(),
         "Auth sent before confirmation"
     );
+    wait_for_all_ws_closed(&server).await;
     assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(server.ws_established.load(Ordering::SeqCst), 2);
+    assert_eq!(server.closed.load(Ordering::SeqCst), 2);
     decision_tx.send(true).unwrap();
     let status = wait_until(&connection, Duration::from_secs(5), |s| {
         s.phase == "disconnected"
@@ -698,6 +837,7 @@ async fn tofu_prompt_blocks_auth_until_explicit_confirmation_or_decline() {
     );
     let auths = server.auth_messages();
     assert_eq!(server.connections.load(Ordering::SeqCst), 3);
+    assert_eq!(server.ws_established.load(Ordering::SeqCst), 3);
     assert_eq!(
         auths.len(),
         1,
@@ -722,6 +862,7 @@ async fn confirmation_timeout_declines_without_auth_or_pins_and_ignores_late_acc
     let decision_rx = Mutex::new(decision_rx);
     let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
         .unwrap()
+        .with_confirm_new_servers(true)
         .with_trust_confirm_timeout(Duration::from_millis(250))
         .with_trust_confirm(Arc::new(move |prompt| {
             prompt_tx.send(prompt.clone()).unwrap();
@@ -736,6 +877,8 @@ async fn confirmation_timeout_declines_without_auth_or_pins_and_ignores_late_acc
         .unwrap();
     assert_eq!(prompt.server_id, uuid);
     assert_eq!(prompt.fingerprint, cert.fingerprint);
+    assert_eq!(prompt.kind, TrustPromptKind::ConfirmNewServer);
+    wait_for_all_ws_closed(&server).await;
     assert_eq!(
         server.connections.load(Ordering::SeqCst),
         1,
@@ -797,6 +940,7 @@ async fn formal_handshake_after_confirmation_is_pinned_to_the_confirmed_certific
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
     let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
         .unwrap()
+        .with_confirm_new_servers(true)
         .with_trust_confirm(Arc::new(move |prompt| {
             prompt_tx.send(prompt.clone()).unwrap();
             Ok(true)
@@ -810,6 +954,8 @@ async fn formal_handshake_after_confirmation_is_pinned_to_the_confirmed_certific
         .unwrap();
     assert_eq!(prompt.server_id, uuid);
     assert_eq!(prompt.fingerprint, confirmed.fingerprint);
+    assert_eq!(prompt.kind, TrustPromptKind::ConfirmNewServer);
+    wait_for_all_ws_closed(&server).await;
 
     let status = wait_until(&connection, Duration::from_secs(5), |s| {
         s.phase == "disconnected"
@@ -837,6 +983,235 @@ async fn formal_handshake_after_confirmation_is_pinned_to_the_confirmed_certific
     );
     assert!(!tls::cert_pins_path(&dir).exists());
     assert!(!dir.join("server-pins.json").exists());
+}
+
+#[tokio::test]
+async fn fingerprint_change_warns_with_full_values_and_preset_cannot_bypass() {
+    let uuid = server_id(4);
+    let old = cert_for(4);
+    let new = cert_for(4);
+    assert_ne!(old.fingerprint, new.fingerprint);
+    let server = capture_server(new.clone(), uuid.clone(), &[&rustls::version::TLS13]).await;
+    let temp = TempDir::new("fp-change-warning");
+    let dir = temp.path().join("client");
+    let origin = format!("https://{}", server.addr);
+    seed_pins(&dir, &origin, &uuid, std::slice::from_ref(&old.fingerprint));
+    let pins_before = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_before = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
+    let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
+        .unwrap()
+        // Even a preset equal to the new fingerprint cannot replace a warning.
+        .with_trust_fingerprint(new.fingerprint.clone())
+        .with_trust_confirm(Arc::new(move |prompt| {
+            prompt_tx.send(prompt.clone()).unwrap();
+            Ok(decision_rx.lock().unwrap().recv().unwrap())
+        }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, ReconnectPolicy::default())
+            .unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prompt.kind,
+        TrustPromptKind::IdentityChange(IdentityChangeKind::FingerprintChanged)
+    );
+    assert_eq!(prompt.server_id, uuid);
+    assert_eq!(prompt.fingerprint, new.fingerprint);
+    assert_eq!(prompt.previous_fingerprints, vec![old.fingerprint.clone()]);
+    assert_eq!(prompt.old_server_id, None);
+    assert_eq!(prompt.fingerprint.len(), 43);
+    assert_eq!(prompt.previous_fingerprints[0].len(), 43);
+
+    wait_for_all_ws_closed(&server).await;
+    assert_eq!(
+        server.ws_established.load(Ordering::SeqCst),
+        1,
+        "only the un-pinned change probe should reach WebSocket"
+    );
+    assert_eq!(
+        server.closed.load(Ordering::SeqCst),
+        1,
+        "the change probe must be closed before asking"
+    );
+    assert!(
+        server.records.lock().unwrap().is_empty(),
+        "the change probe must send no text frames at all before confirmation"
+    );
+    assert!(
+        server.auth_messages().is_empty(),
+        "the change probe must not send Auth"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+
+    decision_tx.send(false).unwrap();
+    let status = wait_until(&connection, Duration::from_secs(5), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert!(
+        status.message.contains("未确认服务器身份变化"),
+        "{}",
+        status.message
+    );
+    assert!(server.auth_messages().is_empty(), "Auth sent after decline");
+    assert_eq!(server.ws_established.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+}
+
+#[tokio::test]
+async fn uuid_change_warns_with_old_and_new_uuid_and_full_fingerprints() {
+    let old_uuid = server_id(6);
+    let new_uuid = server_id(7);
+    let old = cert_for(6);
+    let new = cert_for(7);
+    let server = capture_server(new.clone(), new_uuid.clone(), &[&rustls::version::TLS13]).await;
+    let temp = TempDir::new("uuid-change-warning");
+    let dir = temp.path().join("client");
+    let origin = format!("https://{}", server.addr);
+    seed_pins(
+        &dir,
+        &origin,
+        &old_uuid,
+        std::slice::from_ref(&old.fingerprint),
+    );
+    let pins_before = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_before = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
+    let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
+        .unwrap()
+        .with_trust_confirm(Arc::new(move |prompt| {
+            prompt_tx.send(prompt.clone()).unwrap();
+            Ok(decision_rx.lock().unwrap().recv().unwrap())
+        }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, ReconnectPolicy::default())
+            .unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(5), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prompt.kind,
+        TrustPromptKind::IdentityChange(IdentityChangeKind::ServerIdChanged)
+    );
+    assert_eq!(prompt.server_id, new_uuid);
+    assert_eq!(prompt.old_server_id.as_deref(), Some(old_uuid.as_str()));
+    assert_eq!(prompt.fingerprint, new.fingerprint);
+    assert_eq!(prompt.previous_fingerprints, vec![old.fingerprint.clone()]);
+    assert_eq!(prompt.fingerprint.len(), 43);
+    assert_eq!(prompt.previous_fingerprints[0].len(), 43);
+
+    wait_for_all_ws_closed(&server).await;
+    assert_eq!(server.ws_established.load(Ordering::SeqCst), 1);
+    assert_eq!(server.closed.load(Ordering::SeqCst), 1);
+    assert!(
+        server.records.lock().unwrap().is_empty(),
+        "the change probe must send no text frames at all before confirmation"
+    );
+    assert!(server.auth_messages().is_empty());
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+
+    decision_tx.send(false).unwrap();
+    let status = wait_until(&connection, Duration::from_secs(5), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert!(
+        status.message.contains("未确认服务器身份变化"),
+        "{}",
+        status.message
+    );
+    assert!(server.auth_messages().is_empty());
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+}
+
+#[tokio::test]
+async fn manual_change_without_confirm_callback_fails_closed() {
+    let uuid = server_id(8);
+    let old = cert_for(8);
+    let new = cert_for(8);
+    assert_ne!(old.fingerprint, new.fingerprint);
+    let server = capture_server(new.clone(), uuid.clone(), &[&rustls::version::TLS13]).await;
+    let temp = TempDir::new("change-no-callback");
+    let dir = temp.path().join("client");
+    let origin = format!("https://{}", server.addr);
+    seed_pins(&dir, &origin, &uuid, std::slice::from_ref(&old.fingerprint));
+    let pins_before = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_before = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+
+    // Even a preset equal to the new fingerprint cannot replace the explicit
+    // warning callback; without a callback the change fails closed.
+    let options = bookmark_options(&tls_bookmark(server.addr), &PLAIN)
+        .unwrap()
+        .with_trust_fingerprint(new.fingerprint.clone());
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, ReconnectPolicy::default())
+            .unwrap();
+    let status = wait_until(&connection, Duration::from_secs(5), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert_eq!(status.phase, "disconnected", "{}", status.message);
+    assert!(
+        status.message.contains("需要明确确认"),
+        "{}",
+        status.message
+    );
+    assert!(
+        status.message.contains("未提供确认回调"),
+        "{}",
+        status.message
+    );
+    wait_for_all_ws_closed(&server).await;
+    assert_eq!(server.ws_established.load(Ordering::SeqCst), 1);
+    assert_eq!(server.closed.load(Ordering::SeqCst), 1);
+    assert!(server.records.lock().unwrap().is_empty());
+    assert!(server.auth_messages().is_empty());
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
 }
 
 #[tokio::test]

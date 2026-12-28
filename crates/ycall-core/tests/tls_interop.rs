@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ycall_core::tls::{self, TrustPrompt};
 use ycall_core::{
-    Bookmark, Connection, Identity, KeyProtection, ReconnectPolicy, Status, bookmark_options,
-    platform,
+    Bookmark, Connection, ConnectionEvent, Identity, IdentityChangeKind, KeyProtection,
+    ReconnectPolicy, Status, TrustPromptKind, bookmark_options, platform,
 };
 
 struct PlainProtection;
@@ -240,8 +240,22 @@ async fn wait_status(
     }
 }
 
+async fn wait_event(
+    events: &mut tokio::sync::broadcast::Receiver<ConnectionEvent>,
+    timeout: Duration,
+) -> ConnectionEvent {
+    tokio::time::timeout(timeout, events.recv())
+        .await
+        .expect("timed out waiting for connection event")
+        .expect("connection event channel closed")
+}
+
+fn read_origin_pins(dir: &Path) -> BTreeMap<String, String> {
+    serde_json::from_slice(&std::fs::read(dir.join("server-pins.json")).unwrap()).unwrap()
+}
+
 #[tokio::test]
-async fn real_tofu_prompt_decline_confirm_reconnect_and_byte_preservation() {
+async fn real_strict_new_server_prompt_decline_confirm_reconnect_byte_preservation() {
     let Some(binary) = server_binary() else {
         eprintln!(
             "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
@@ -276,10 +290,12 @@ async fn real_tofu_prompt_decline_confirm_reconnect_and_byte_preservation() {
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
     let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
     let decision_rx = Mutex::new(decision_rx);
-    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |p| {
-        prompt_tx.send(p.clone()).unwrap();
-        Ok(decision_rx.lock().unwrap().recv().unwrap())
-    }));
+    let options = client_options(&dir, server.tls_port)
+        .with_confirm_new_servers(true)
+        .with_trust_confirm(Arc::new(move |p| {
+            prompt_tx.send(p.clone()).unwrap();
+            Ok(decision_rx.lock().unwrap().recv().unwrap())
+        }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
     let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
@@ -288,6 +304,8 @@ async fn real_tofu_prompt_decline_confirm_reconnect_and_byte_preservation() {
         .unwrap();
     assert_eq!(prompt.server_id, expected.server_id);
     assert_eq!(prompt.fingerprint, expected.fingerprint);
+    assert_eq!(prompt.kind, TrustPromptKind::ConfirmNewServer);
+    assert_eq!(prompt.old_server_id, None);
     assert!(prompt.previous_fingerprints.is_empty());
     assert_eq!(
         std::fs::read(dir.join("server-pins.json")).unwrap(),
@@ -311,16 +329,19 @@ async fn real_tofu_prompt_decline_confirm_reconnect_and_byte_preservation() {
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
     let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
     let decision_rx = Mutex::new(decision_rx);
-    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |p| {
-        prompt_tx.send(p.clone()).unwrap();
-        Ok(decision_rx.lock().unwrap().recv().unwrap())
-    }));
+    let options = client_options(&dir, server.tls_port)
+        .with_confirm_new_servers(true)
+        .with_trust_confirm(Arc::new(move |p| {
+            prompt_tx.send(p.clone()).unwrap();
+            Ok(decision_rx.lock().unwrap().recv().unwrap())
+        }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
     let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(prompt.kind, TrustPromptKind::ConfirmNewServer);
     assert_eq!(prompt.fingerprint, expected.fingerprint);
     assert_eq!(
         std::fs::read(dir.join("server-pins.json")).unwrap(),
@@ -410,6 +431,105 @@ async fn real_tofu_prompt_decline_confirm_reconnect_and_byte_preservation() {
 }
 
 #[tokio::test]
+async fn real_default_first_use_silently_remembers_notice_once_and_reconnect_unchanged() {
+    let Some(binary) = server_binary() else {
+        eprintln!(
+            "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
+        );
+        return;
+    };
+    let server_temp = TempDir::new("server-silent-tofu");
+    let mut server = Server::start_fresh(&binary, server_temp.path());
+    let expected = server.cert_info().unwrap();
+    let temp = TempDir::new("silent-tofu");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_for_cb = prompts.clone();
+    let notices = Arc::new(Mutex::new(Vec::<tls::CertInfo>::new()));
+    let notices_for_cb = notices.clone();
+    let options = client_options(&dir, server.tls_port)
+        .with_trust_confirm(Arc::new(move |_| {
+            prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }))
+        .with_trust_notice(Arc::new(move |cert| {
+            notices_for_cb.lock().unwrap().push(cert.clone());
+        }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(status.server_id, expected.server_id);
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        0,
+        "default first use is silent"
+    );
+    let notice_list = notices.lock().unwrap().clone();
+    assert_eq!(
+        notice_list,
+        vec![expected.clone()],
+        "exactly one notice, full identity"
+    );
+    let origin = format!("https://127.0.0.1:{}", server.tls_port);
+    let origins: BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.join("server-pins.json")).unwrap()).unwrap();
+    assert_eq!(
+        origins.get(&origin).map(String::as_str),
+        Some(expected.server_id.as_str())
+    );
+    assert_eq!(
+        tls::load_cert_pins(&dir)
+            .unwrap()
+            .get(&expected.server_id)
+            .unwrap(),
+        &vec![expected.fingerprint.clone()]
+    );
+    let pins_after_first = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_after_first = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Reconnect with existing pins: no prompt, no notice, and no file rewrite.
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_for_cb = prompts.clone();
+    let notices = Arc::new(AtomicUsize::new(0));
+    let notices_for_cb = notices.clone();
+    let options = client_options(&dir, server.tls_port)
+        .with_trust_confirm(Arc::new(move |_| {
+            prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }))
+        .with_trust_notice(Arc::new(move |_| {
+            notices_for_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(notices.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_after_first
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_after_first
+    );
+    drop(connection);
+    server.stop();
+}
+
+#[tokio::test]
 async fn real_confirmation_longer_than_connect_and_server_auth_timeouts_still_succeeds() {
     let Some(binary) = server_binary() else {
         eprintln!(
@@ -427,10 +547,12 @@ async fn real_confirmation_longer_than_connect_and_server_auth_timeouts_still_su
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
     let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
     let decision_rx = Mutex::new(decision_rx);
-    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |p| {
-        prompt_tx.send(p.clone()).unwrap();
-        Ok(decision_rx.lock().unwrap().recv().unwrap())
-    }));
+    let options = client_options(&dir, server.tls_port)
+        .with_confirm_new_servers(true)
+        .with_trust_confirm(Arc::new(move |p| {
+            prompt_tx.send(p.clone()).unwrap();
+            Ok(decision_rx.lock().unwrap().recv().unwrap())
+        }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
     let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
@@ -439,6 +561,7 @@ async fn real_confirmation_longer_than_connect_and_server_auth_timeouts_still_su
         .unwrap();
     assert_eq!(prompt.server_id, expected.server_id);
     assert_eq!(prompt.fingerprint, expected.fingerprint);
+    assert_eq!(prompt.kind, TrustPromptKind::ConfirmNewServer);
     assert!(!tls::cert_pins_path(&dir).exists());
     assert!(!dir.join("server-pins.json").exists());
 
@@ -503,6 +626,7 @@ async fn real_trust_fingerprint_correct_wrong_and_malformed() {
     let prompts = Arc::new(AtomicUsize::new(0));
     let prompts_for_cb = prompts.clone();
     let options = client_options(&dir, server.tls_port)
+        .with_confirm_new_servers(true)
         .with_trust_fingerprint("A".repeat(43))
         .with_trust_confirm(Arc::new(move |_| {
             prompts_for_cb.fetch_add(1, Ordering::SeqCst);
@@ -528,9 +652,18 @@ async fn real_trust_fingerprint_correct_wrong_and_malformed() {
     assert!(!tls::cert_pins_path(&dir).exists());
     assert!(!dir.join("server-pins.json").exists());
 
-    // Correct preset: no prompt, saves pins, and reconnect needs no preset.
-    let options =
-        client_options(&dir, server.tls_port).with_trust_fingerprint(expected.fingerprint.clone());
+    // Correct preset skips even strict-mode first-use prompt, saves pins, and
+    // reconnect needs no preset.
+    let options = client_options(&dir, server.tls_port)
+        .with_confirm_new_servers(true)
+        .with_trust_fingerprint(expected.fingerprint.clone())
+        .with_trust_confirm(Arc::new({
+            let prompts = prompts.clone();
+            move |_| {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }
+        }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
     let status = wait_status(&connection, Duration::from_secs(8), |s| {
@@ -539,6 +672,11 @@ async fn real_trust_fingerprint_correct_wrong_and_malformed() {
     .await;
     assert_eq!(status.phase, "connected", "{}", status.message);
     assert_eq!(status.server_id, expected.server_id);
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        0,
+        "a matching preset must skip the strict first-use prompt"
+    );
     let saved = [
         std::fs::read(dir.join("server-pins.json")).unwrap(),
         std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
@@ -564,7 +702,7 @@ async fn real_trust_fingerprint_correct_wrong_and_malformed() {
 }
 
 #[tokio::test]
-async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu() {
+async fn real_fingerprint_change_on_reconnect_terminates_emits_event_and_preserves_pins() {
     let Some(binary) = server_binary() else {
         eprintln!(
             "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
@@ -574,17 +712,15 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
     let server_temp = TempDir::new("server-rotate");
     let mut server = Server::start_fresh(&binary, server_temp.path());
     let old = server.cert_info().unwrap();
-    let temp = TempDir::new("rotate");
+    let temp = TempDir::new("rotate-event");
     let dir = temp.path().join("client");
     let _identity = Identity::load(&dir, &PLAIN).unwrap();
     let prompts = Arc::new(AtomicUsize::new(0));
     let prompts_for_cb = prompts.clone();
-    let options = client_options(&dir, server.tls_port)
-        .with_trust_fingerprint(old.fingerprint.clone())
-        .with_trust_confirm(Arc::new(move |_| {
-            prompts_for_cb.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
-        }));
+    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |_| {
+        prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
     let status = wait_status(&connection, Duration::from_secs(8), |s| {
@@ -592,23 +728,52 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
     })
     .await;
     assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
     let pins_before = std::fs::read(dir.join("server-pins.json")).unwrap();
     let certs_before = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+    let mut events = connection.subscribe();
 
-    // Rotate the server key/cert (same DB => same UUID) while the connection is
-    // live. The client reconnects automatically and must terminate at the pin
-    // mismatch without prompting or retrying, preserving old pins.
+    // Rotate the server key/cert (same DB => same UUID) while connected. Auto
+    // reconnect must terminate without prompting/accepting and emit one event.
     let started = Instant::now();
     server.restart(true);
     let new = server.cert_info().unwrap();
     assert_eq!(new.server_id, old.server_id);
     assert_ne!(new.fingerprint, old.fingerprint);
+    let event = wait_event(&mut events, Duration::from_secs(12)).await;
+    let change = match event {
+        ConnectionEvent::ServerIdentityChanged(change) => change,
+        other => panic!("unexpected connection event: {other:?}"),
+    };
+    assert_eq!(change.kind, IdentityChangeKind::FingerprintChanged);
+    assert_eq!(change.old_server_id, old.server_id);
+    assert_eq!(change.new_server_id, new.server_id);
+    assert_eq!(change.old_fingerprints, vec![old.fingerprint.clone()]);
+    assert_eq!(change.new_fingerprint, new.fingerprint);
+    assert_eq!(change.old_fingerprints[0].len(), 43);
+    assert_eq!(change.new_fingerprint.len(), 43);
     let status = wait_status(&connection, Duration::from_secs(12), |s| {
         s.phase == "disconnected"
     })
     .await;
     assert_eq!(status.phase, "disconnected", "{}", status.message);
     assert!(status.message.contains("指纹已改变"), "{}", status.message);
+    assert!(
+        status.message.contains("自动重连已终止"),
+        "{}",
+        status.message
+    );
+    assert!(
+        status.message.contains("未自动接受变更"),
+        "{}",
+        status.message
+    );
+    assert!(status.message.contains("未修改记录"), "{}", status.message);
+    assert!(
+        status.message.contains("未自动替换 pin"),
+        "{}",
+        status.message
+    );
     assert!(
         status.message.contains(&old.fingerprint),
         "{}",
@@ -619,7 +784,6 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
         "{}",
         status.message
     );
-    assert!(status.message.contains("未自动替换"), "{}", status.message);
     assert!(
         started.elapsed() < Duration::from_secs(7),
         "mismatch retried for {:?}",
@@ -628,7 +792,97 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
     assert_eq!(
         prompts.load(Ordering::SeqCst),
         0,
-        "reconnect must not prompt"
+        "auto reconnect must not prompt"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+    drop(connection);
+    server.stop();
+}
+
+#[tokio::test]
+async fn real_fingerprint_change_manual_warns_declines_then_acceptance_updates_pins() {
+    let Some(binary) = server_binary() else {
+        eprintln!(
+            "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
+        );
+        return;
+    };
+    let server_temp = TempDir::new("server-rotate-manual");
+    let mut server = Server::start_fresh(&binary, server_temp.path());
+    let old = server.cert_info().unwrap();
+    let temp = TempDir::new("rotate-manual");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+    let connection = Connection::start_with_policy(
+        dir.clone(),
+        client_options(&dir, server.tls_port),
+        &PLAIN,
+        fast_policy(),
+    )
+    .unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    let pins_before = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_before = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    server.restart(true);
+    let new = server.cert_info().unwrap();
+    assert_eq!(new.server_id, old.server_id);
+    assert_ne!(new.fingerprint, old.fingerprint);
+
+    // Declining the warning must not touch either pin file.
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
+    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |p| {
+        prompt_tx.send(p.clone()).unwrap();
+        Ok(decision_rx.lock().unwrap().recv().unwrap())
+    }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prompt.kind,
+        TrustPromptKind::IdentityChange(IdentityChangeKind::FingerprintChanged)
+    );
+    assert_eq!(prompt.server_id, new.server_id);
+    assert_eq!(prompt.fingerprint, new.fingerprint);
+    assert_eq!(prompt.previous_fingerprints, vec![old.fingerprint.clone()]);
+    assert_eq!(prompt.old_server_id, None);
+    assert_eq!(prompt.fingerprint.len(), 43);
+    assert_eq!(prompt.previous_fingerprints[0].len(), 43);
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+    decision_tx.send(false).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert!(
+        status.message.contains("未确认服务器身份变化"),
+        "{}",
+        status.message
     );
     assert_eq!(
         std::fs::read(dir.join("server-pins.json")).unwrap(),
@@ -640,15 +894,62 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
     );
     drop(connection);
 
-    // Only an explicit reset of the UUID's pins enables a fresh TOFU. This is
-    // the same Options path the CLI `--reset-pin` sets; it runs before connect.
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen_for_cb = seen.clone();
-    let mut options = client_options(&dir, server.tls_port);
-    options.reset_pin = Some(old.server_id.clone());
-    options.trust_confirm = Some(Arc::new(move |p| {
-        seen_for_cb.lock().unwrap().push(p.clone());
-        Ok(true)
+    // Accepting the warning updates the same UUID's pin to the new fingerprint.
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
+    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |p| {
+        prompt_tx.send(p.clone()).unwrap();
+        Ok(decision_rx.lock().unwrap().recv().unwrap())
+    }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prompt.kind,
+        TrustPromptKind::IdentityChange(IdentityChangeKind::FingerprintChanged)
+    );
+    assert_eq!(prompt.fingerprint, new.fingerprint);
+    assert_eq!(prompt.previous_fingerprints, vec![old.fingerprint.clone()]);
+    decision_tx.send(true).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(status.server_id, new.server_id);
+    let origin = format!("https://127.0.0.1:{}", server.tls_port);
+    let origins = read_origin_pins(&dir);
+    assert_eq!(
+        origins.get(&origin).map(String::as_str),
+        Some(new.server_id.as_str())
+    );
+    let certs = tls::load_cert_pins(&dir).unwrap();
+    assert_eq!(
+        certs.get(&new.server_id),
+        Some(&vec![new.fingerprint.clone()])
+    );
+    assert!(
+        !certs
+            .values()
+            .flatten()
+            .any(|fingerprint| fingerprint == &old.fingerprint),
+        "old fingerprint must no longer be trusted after replacement"
+    );
+    let pins_after = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_after = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Later reconnect uses the updated pin without any prompt or rewrite.
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_for_cb = prompts.clone();
+    let options = client_options(&dir, server.tls_port).with_trust_confirm(Arc::new(move |_| {
+        prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(false)
     }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
@@ -657,11 +958,80 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
     })
     .await;
     assert_eq!(status.phase, "connected", "{}", status.message);
-    let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].server_id, new.server_id);
-    assert_eq!(seen[0].fingerprint, new.fingerprint);
-    assert!(seen[0].previous_fingerprints.is_empty());
+    assert_eq!(status.server_id, new.server_id);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_after
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_after
+    );
+    drop(connection);
+    server.stop();
+}
+
+#[tokio::test]
+async fn real_reset_pin_still_clears_and_reapplies_first_use_policy() {
+    let Some(binary) = server_binary() else {
+        eprintln!(
+            "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
+        );
+        return;
+    };
+    let server_temp = TempDir::new("server-reset");
+    let mut server = Server::start_fresh(&binary, server_temp.path());
+    let old = server.cert_info().unwrap();
+    let temp = TempDir::new("reset-policy");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+    let connection = Connection::start_with_policy(
+        dir.clone(),
+        client_options(&dir, server.tls_port),
+        &PLAIN,
+        fast_policy(),
+    )
+    .unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    server.restart(true);
+    let new = server.cert_info().unwrap();
+    assert_eq!(new.server_id, old.server_id);
+    assert_ne!(new.fingerprint, old.fingerprint);
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_for_cb = prompts.clone();
+    let notices = Arc::new(Mutex::new(Vec::<tls::CertInfo>::new()));
+    let notices_for_cb = notices.clone();
+    let mut options = client_options(&dir, server.tls_port);
+    options.reset_pin = Some(old.server_id.clone());
+    options.trust_confirm = Some(Arc::new(move |_| {
+        prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(false)
+    }));
+    options.trust_notice = Some(Arc::new(move |cert| {
+        notices_for_cb.lock().unwrap().push(cert.clone());
+    }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(status.server_id, new.server_id);
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        0,
+        "after reset, default first use is silent again"
+    );
+    assert_eq!(notices.lock().unwrap().clone(), vec![new.clone()]);
     assert_eq!(
         tls::load_cert_pins(&dir)
             .unwrap()
@@ -669,10 +1039,10 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
             .unwrap(),
         &vec![new.fingerprint.clone()]
     );
-    let pins: BTreeMap<String, String> =
-        serde_json::from_slice(&std::fs::read(dir.join("server-pins.json")).unwrap()).unwrap();
+    let origins = read_origin_pins(&dir);
     assert_eq!(
-        pins.get(&format!("https://127.0.0.1:{}", server.tls_port))
+        origins
+            .get(&format!("https://127.0.0.1:{}", server.tls_port))
             .map(String::as_str),
         Some(new.server_id.as_str())
     );
@@ -681,21 +1051,26 @@ async fn real_fingerprint_change_on_reconnect_is_terminal_then_reset_allows_tofu
 }
 
 #[tokio::test]
-async fn real_uuid_change_is_rejected_with_old_new_fingerprints_and_reset_retrusts() {
+async fn real_uuid_change_on_reconnect_terminates_emits_event_and_preserves_pins() {
     let Some(binary) = server_binary() else {
         eprintln!(
             "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
         );
         return;
     };
-    let old_temp = TempDir::new("server-uuid-old");
+    let old_temp = TempDir::new("server-uuid-old-event");
     let mut old_server = Server::start_fresh(&binary, old_temp.path());
     let old = old_server.cert_info().unwrap();
-    let temp = TempDir::new("uuid-change");
+    let temp = TempDir::new("uuid-event");
     let dir = temp.path().join("client");
     let _identity = Identity::load(&dir, &PLAIN).unwrap();
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_for_cb = prompts.clone();
     let options =
-        client_options(&dir, old_server.tls_port).with_trust_fingerprint(old.fingerprint.clone());
+        client_options(&dir, old_server.tls_port).with_trust_confirm(Arc::new(move |_| {
+            prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
     let status = wait_status(&connection, Duration::from_secs(8), |s| {
@@ -703,31 +1078,52 @@ async fn real_uuid_change_is_rejected_with_old_new_fingerprints_and_reset_retrus
     })
     .await;
     assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
     let pins_before = std::fs::read(dir.join("server-pins.json")).unwrap();
     let certs_before = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
-    drop(connection);
-    old_server.stop();
+    let mut events = connection.subscribe();
     let tls_port = old_server.tls_port;
     let media_port = old_server.media_port;
-
-    // Same origin/ports, brand-new database => new server UUID and new cert.
-    let new_temp = TempDir::new("server-uuid-new");
+    old_server.stop();
+    let new_temp = TempDir::new("server-uuid-new-event");
     let mut new_server = Server::start(&binary, new_temp.path(), tls_port, media_port);
     let new = new_server.cert_info().unwrap();
     assert_ne!(new.server_id, old.server_id);
-    let prompts = Arc::new(AtomicUsize::new(0));
-    let prompts_for_cb = prompts.clone();
-    let options = client_options(&dir, tls_port).with_trust_confirm(Arc::new(move |_| {
-        prompts_for_cb.fetch_add(1, Ordering::SeqCst);
-        Ok(true)
-    }));
-    let connection =
-        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
-    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+
+    let event = wait_event(&mut events, Duration::from_secs(15)).await;
+    let change = match event {
+        ConnectionEvent::ServerIdentityChanged(change) => change,
+        other => panic!("unexpected connection event: {other:?}"),
+    };
+    assert_eq!(change.kind, IdentityChangeKind::ServerIdChanged);
+    assert_eq!(change.old_server_id, old.server_id);
+    assert_eq!(change.new_server_id, new.server_id);
+    assert_eq!(change.old_fingerprints, vec![old.fingerprint.clone()]);
+    assert_eq!(change.new_fingerprint, new.fingerprint);
+    assert_eq!(change.old_fingerprints[0].len(), 43);
+    assert_eq!(change.new_fingerprint.len(), 43);
+    let status = wait_status(&connection, Duration::from_secs(12), |s| {
         s.phase == "disconnected"
     })
     .await;
+    assert_eq!(status.phase, "disconnected", "{}", status.message);
     assert!(status.message.contains("UUID 已改变"), "{}", status.message);
+    assert!(
+        status.message.contains("自动重连已终止"),
+        "{}",
+        status.message
+    );
+    assert!(
+        status.message.contains("未自动接受变更"),
+        "{}",
+        status.message
+    );
+    assert!(status.message.contains("未修改记录"), "{}", status.message);
+    assert!(
+        status.message.contains("未自动替换 pin"),
+        "{}",
+        status.message
+    );
     assert!(
         status.message.contains(&old.server_id),
         "{}",
@@ -757,15 +1153,161 @@ async fn real_uuid_change_is_rejected_with_old_new_fingerprints_and_reset_retrus
         std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
         certs_before
     );
+    drop(connection);
+    new_server.stop();
+}
 
-    let report = tls::reset_pin(&dir, &old.server_id).unwrap();
-    assert!(report.cert_removed);
-    assert!(report.origins_removed >= 1);
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen_for_cb = seen.clone();
+#[tokio::test]
+async fn real_uuid_change_manual_warns_declines_then_acceptance_updates_origin_and_pin() {
+    let Some(binary) = server_binary() else {
+        eprintln!(
+            "skipping real TLS interop: YCALL_SERVER_BIN not set and sibling server build absent"
+        );
+        return;
+    };
+    let old_temp = TempDir::new("server-uuid-old-manual");
+    let mut old_server = Server::start_fresh(&binary, old_temp.path());
+    let old = old_server.cert_info().unwrap();
+    let temp = TempDir::new("uuid-manual");
+    let dir = temp.path().join("client");
+    let _identity = Identity::load(&dir, &PLAIN).unwrap();
+    let connection = Connection::start_with_policy(
+        dir.clone(),
+        client_options(&dir, old_server.tls_port),
+        &PLAIN,
+        fast_policy(),
+    )
+    .unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    let pins_before = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_before = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let tls_port = old_server.tls_port;
+    let media_port = old_server.media_port;
+    old_server.stop();
+    let new_temp = TempDir::new("server-uuid-new-manual");
+    let mut new_server = Server::start(&binary, new_temp.path(), tls_port, media_port);
+    let new = new_server.cert_info().unwrap();
+    assert_ne!(new.server_id, old.server_id);
+    let origin = format!("https://127.0.0.1:{tls_port}");
+
+    // Declining the UUID-change warning preserves both old records.
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
     let options = client_options(&dir, tls_port).with_trust_confirm(Arc::new(move |p| {
-        seen_for_cb.lock().unwrap().push(p.clone());
-        Ok(true)
+        prompt_tx.send(p.clone()).unwrap();
+        Ok(decision_rx.lock().unwrap().recv().unwrap())
+    }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prompt.kind,
+        TrustPromptKind::IdentityChange(IdentityChangeKind::ServerIdChanged)
+    );
+    assert_eq!(prompt.server_id, new.server_id);
+    assert_eq!(
+        prompt.old_server_id.as_deref(),
+        Some(old.server_id.as_str())
+    );
+    assert_eq!(prompt.fingerprint, new.fingerprint);
+    assert_eq!(prompt.previous_fingerprints, vec![old.fingerprint.clone()]);
+    assert_eq!(prompt.fingerprint.len(), 43);
+    assert_eq!(prompt.previous_fingerprints[0].len(), 43);
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+    decision_tx.send(false).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "disconnected"
+    })
+    .await;
+    assert!(
+        status.message.contains("未确认服务器身份变化"),
+        "{}",
+        status.message
+    );
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_before
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_before
+    );
+    drop(connection);
+
+    // Accepting rebinds the origin and writes the new UUID's pin, keeping the
+    // old UUID's certificate record for explicit --reset-pin cleanup.
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<TrustPrompt>();
+    let (decision_tx, decision_rx) = std::sync::mpsc::channel::<bool>();
+    let decision_rx = Mutex::new(decision_rx);
+    let options = client_options(&dir, tls_port).with_trust_confirm(Arc::new(move |p| {
+        prompt_tx.send(p.clone()).unwrap();
+        Ok(decision_rx.lock().unwrap().recv().unwrap())
+    }));
+    let connection =
+        Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
+    let prompt = tokio::time::timeout(Duration::from_secs(8), prompt_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prompt.kind,
+        TrustPromptKind::IdentityChange(IdentityChangeKind::ServerIdChanged)
+    );
+    assert_eq!(prompt.server_id, new.server_id);
+    assert_eq!(
+        prompt.old_server_id.as_deref(),
+        Some(old.server_id.as_str())
+    );
+    decision_tx.send(true).unwrap();
+    let status = wait_status(&connection, Duration::from_secs(8), |s| {
+        s.phase == "connected" && s.snapshot.is_some()
+    })
+    .await;
+    assert_eq!(status.phase, "connected", "{}", status.message);
+    assert_eq!(status.server_id, new.server_id);
+    let origins = read_origin_pins(&dir);
+    assert_eq!(
+        origins.get(&origin).map(String::as_str),
+        Some(new.server_id.as_str())
+    );
+    let certs = tls::load_cert_pins(&dir).unwrap();
+    assert_eq!(
+        certs.get(&new.server_id),
+        Some(&vec![new.fingerprint.clone()])
+    );
+    assert_eq!(
+        certs.get(&old.server_id),
+        Some(&vec![old.fingerprint.clone()]),
+        "old UUID certificate record stays until --reset-pin"
+    );
+    let pins_after = std::fs::read(dir.join("server-pins.json")).unwrap();
+    let certs_after = std::fs::read(tls::cert_pins_path(&dir)).unwrap();
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Later reconnect trusts the new identity silently and leaves files intact.
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_for_cb = prompts.clone();
+    let options = client_options(&dir, tls_port).with_trust_confirm(Arc::new(move |_| {
+        prompts_for_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(false)
     }));
     let connection =
         Connection::start_with_policy(dir.clone(), options, &PLAIN, fast_policy()).unwrap();
@@ -775,10 +1317,15 @@ async fn real_uuid_change_is_rejected_with_old_new_fingerprints_and_reset_retrus
     .await;
     assert_eq!(status.phase, "connected", "{}", status.message);
     assert_eq!(status.server_id, new.server_id);
-    let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].fingerprint, new.fingerprint);
-    assert_eq!(seen[0].server_id, new.server_id);
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read(dir.join("server-pins.json")).unwrap(),
+        pins_after
+    );
+    assert_eq!(
+        std::fs::read(tls::cert_pins_path(&dir)).unwrap(),
+        certs_after
+    );
     drop(connection);
     new_server.stop();
 }
