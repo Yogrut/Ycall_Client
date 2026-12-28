@@ -20,8 +20,8 @@ use ycall_core::tls::{
     server_cert_info,
 };
 use ycall_core::{
-    Bookmark, Connection, Identity, IdentityChangeKind, KeyProtection, ReconnectPolicy,
-    TrustPromptKind, bookmark_options, origin, platform,
+    Bookmark, Connection, DEFAULT_CONTROL_PORT, Identity, IdentityChangeKind, KeyProtection,
+    ReconnectPolicy, TrustPromptKind, bookmark_options, origin, platform,
 };
 
 struct PlainProtection;
@@ -291,9 +291,9 @@ fn reset_removes_only_the_explicit_uuid_and_its_origin_entries() {
     std::fs::write(
         dir.join("server-pins.json"),
         serde_json::to_vec(&BTreeMap::from([
-            ("https://a.example:3040".to_owned(), uuid_a.clone()),
-            ("https://b.example:3040".to_owned(), uuid_b.clone()),
-            ("http://legacy.example:3040".to_owned(), uuid_a.clone()),
+            ("https://a.example".to_owned(), uuid_a.clone()),
+            ("https://b.example".to_owned(), uuid_b.clone()),
+            ("http://legacy.example".to_owned(), uuid_a.clone()),
         ]))
         .unwrap(),
     )
@@ -308,7 +308,7 @@ fn reset_removes_only_the_explicit_uuid_and_its_origin_entries() {
     let origins: BTreeMap<String, String> =
         serde_json::from_slice(&std::fs::read(dir.join("server-pins.json")).unwrap()).unwrap();
     assert_eq!(origins.len(), 1);
-    assert!(origins.contains_key("https://b.example:3040"));
+    assert!(origins.contains_key("https://b.example"));
     // Repeating the reset, or a typo UUID, is rejected without touching files.
     let pin_bytes = std::fs::read(dir.join("server-pins.json")).unwrap();
     let cert_bytes = std::fs::read(tls::cert_pins_path(dir)).unwrap();
@@ -355,25 +355,39 @@ fn policy_options(address: &str) -> ycall_core::Options {
 
 #[test]
 fn origin_and_plaintext_policy_default_to_https_and_reject_non_loopback() {
+    let temp_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     assert_eq!(
-        origin("voice.example:8443").unwrap(),
-        "https://voice.example:8443"
-    );
-    assert_eq!(
-        origin("https://voice.example:443").unwrap(),
-        "https://voice.example"
+        origin(&format!("voice.example:{temp_port}")).unwrap(),
+        format!("https://voice.example:{temp_port}")
     );
     assert_eq!(
         origin("wss://voice.example:443").unwrap(),
         "https://voice.example"
     );
     assert_eq!(
-        origin("ws://127.0.0.1:3040").unwrap(),
-        "http://127.0.0.1:3040"
+        origin("voice.example").unwrap(),
+        format!("https://voice.example:{DEFAULT_CONTROL_PORT}")
     );
     assert_eq!(
-        origin("http://127.0.0.1:3040").unwrap(),
-        "http://127.0.0.1:3040"
+        origin("https://voice.example:443").unwrap(),
+        "https://voice.example",
+        "an explicit 443 must not be replaced by the default control port"
+    );
+    assert_eq!(
+        origin(&format!("127.0.0.1:{temp_port}")).unwrap(),
+        format!("https://127.0.0.1:{temp_port}")
+    );
+    assert_eq!(
+        origin("ws://127.0.0.1").unwrap(),
+        format!("http://127.0.0.1:{DEFAULT_CONTROL_PORT}")
+    );
+    assert_eq!(
+        origin("http://127.0.0.1").unwrap(),
+        format!("http://127.0.0.1:{DEFAULT_CONTROL_PORT}")
     );
     for bad in [
         "",
@@ -383,9 +397,15 @@ fn origin_and_plaintext_policy_default_to_https_and_reject_non_loopback() {
     ] {
         assert!(origin(bad).is_err(), "{bad}");
     }
-    assert!(ycall_core::is_loopback_origin("http://127.0.0.1:3040"));
-    assert!(ycall_core::is_loopback_origin("http://[::1]:3040"));
-    assert!(!ycall_core::is_loopback_origin("http://192.0.2.1:3040"));
+    assert!(ycall_core::is_loopback_origin(&format!(
+        "http://127.0.0.1:{DEFAULT_CONTROL_PORT}"
+    )));
+    assert!(ycall_core::is_loopback_origin(&format!(
+        "http://[::1]:{DEFAULT_CONTROL_PORT}"
+    )));
+    assert!(!ycall_core::is_loopback_origin(&format!(
+        "http://192.0.2.1:{DEFAULT_CONTROL_PORT}"
+    )));
 
     let temp = TempDir::new("policy");
     let policy = ReconnectPolicy::default();
@@ -393,7 +413,7 @@ fn origin_and_plaintext_policy_default_to_https_and_reject_non_loopback() {
     // Plaintext without the explicit flag is rejected before any network I/O.
     let error = Connection::start_with_policy(
         dir.clone(),
-        policy_options("http://127.0.0.1:1"),
+        policy_options("http://127.0.0.1"),
         &PLAIN,
         policy,
     )
@@ -401,7 +421,7 @@ fn origin_and_plaintext_policy_default_to_https_and_reject_non_loopback() {
     .unwrap();
     assert!(error.contains("未加密"), "{error}");
     // Non-loopback plaintext is rejected even with --allow-insecure, with warning.
-    let mut options = policy_options("http://192.0.2.1:3040");
+    let mut options = policy_options("http://192.0.2.1");
     options.allow_insecure = true;
     let error = Connection::start_with_policy(dir.clone(), options, &PLAIN, policy)
         .err()
@@ -409,11 +429,11 @@ fn origin_and_plaintext_policy_default_to_https_and_reject_non_loopback() {
     assert!(error.contains("警告"), "{error}");
     assert!(error.contains("非回环"), "{error}");
     // Loopback plaintext with the flag passes policy (connection itself may fail).
-    let mut options = policy_options("http://127.0.0.1:1");
+    let mut options = policy_options("http://127.0.0.1");
     options.allow_insecure = true;
     assert!(Connection::start_with_policy(dir.clone(), options, &PLAIN, policy).is_ok());
     // Invalid preset/reset values are rejected before any network attempt.
-    let mut options = policy_options("https://127.0.0.1:1");
+    let mut options = policy_options("https://127.0.0.1");
     options.trust_fingerprint = Some("not-43".into());
     assert!(
         Connection::start_with_policy(dir.clone(), options, &PLAIN, policy)
@@ -421,7 +441,7 @@ fn origin_and_plaintext_policy_default_to_https_and_reject_non_loopback() {
             .unwrap()
             .contains("43")
     );
-    let mut options = policy_options("https://127.0.0.1:1");
+    let mut options = policy_options("https://127.0.0.1");
     options.reset_pin = Some("not-a-uuid".into());
     assert!(
         Connection::start_with_policy(dir, options, &PLAIN, policy)
@@ -441,7 +461,7 @@ async fn corrupt_cert_pin_store_fails_closed_before_any_network_or_prompt() {
     std::fs::write(&path, &broken).unwrap();
     let prompts = Arc::new(AtomicUsize::new(0));
     let prompts_for_cb = prompts.clone();
-    let mut options = policy_options("https://127.0.0.1:1");
+    let mut options = policy_options("https://127.0.0.1");
     options.trust_confirm = Some(Arc::new(move |_| {
         prompts_for_cb.fetch_add(1, Ordering::SeqCst);
         Ok(true)

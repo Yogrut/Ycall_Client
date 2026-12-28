@@ -676,11 +676,19 @@ mod tests {
 
     #[test]
     fn bind_address_follows_the_endpoint_family() {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         assert_eq!(
-            bind_address_for("127.0.0.1:30500".parse().unwrap()),
+            bind_address_for(format!("127.0.0.1:{port}").parse().unwrap()),
             "0.0.0.0:0"
         );
-        assert_eq!(bind_address_for("[::1]:30500".parse().unwrap()), "[::]:0");
+        assert_eq!(
+            bind_address_for(format!("[::1]:{port}").parse().unwrap()),
+            "[::]:0"
+        );
     }
 
     #[test]

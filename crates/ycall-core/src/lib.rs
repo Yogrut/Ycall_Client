@@ -13,7 +13,8 @@ pub mod tls;
 
 pub use command::Command;
 pub use connection::{
-    Connection, ConnectionEvent, Options, ServerIdentityChange, Status, is_loopback_origin, origin,
+    Connection, ConnectionEvent, DEFAULT_CONTROL_PORT, Options, ServerIdentityChange, Status,
+    is_loopback_origin, origin,
 };
 pub use identity::Identity;
 pub use models::{

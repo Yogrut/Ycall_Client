@@ -2,12 +2,13 @@
 //! a test signal, encode it with Opus, send it from client A through the
 //! Server, decode what client B receives, write a WAV and print a report.
 //!
-//! Run (with a Server listening on an explicit HOST:PORT that has a voice channel):
-//!   cargo run -p ycall-voice --example loopback -- --server HOST:PORT --out loopback.wav
-//!   cargo run -p ycall-voice --example loopback -- --server HOST:PORT --wav input.wav --out loopback.wav
-//!   cargo run -p ycall-voice --example loopback -- --server HOST:PORT --loss 0.1 --out loopback.wav
+//! Run (with a Server listening on HOST or HOST:PORT that has a voice channel):
+//!   cargo run -p ycall-voice --example loopback -- --server HOST[:PORT] --out loopback.wav
+//!   cargo run -p ycall-voice --example loopback -- --server HOST[:PORT] --wav input.wav --out loopback.wav
+//!   cargo run -p ycall-voice --example loopback -- --server HOST[:PORT] --loss 0.1 --out loopback.wav
 //!
-//! `--server` defaults to https; first use silently remembers the server
+//! `--server` defaults to https and uses the client's default control port when
+//! no port is given; first use silently remembers the server
 //! certificate SPKI fingerprint unless `--confirm-new-servers` is given.
 //! Fingerprint/UUID changes ask with a warning; `--trust-fingerprint <43>`
 //! presets first use, and `--allow-insecure` accepts plaintext only for a
@@ -55,7 +56,7 @@ struct Args {
 
 fn print_usage() {
     println!(
-        "用法: loopback --server HOST:PORT [--confirm-new-servers] [--allow-insecure（仅回环明文）] [--trust-fingerprint <43位指纹>] [--out voice-loopback.wav] [--wav input.wav] [--loss 0.1]"
+        "用法: loopback --server HOST[:PORT] [--confirm-new-servers] [--allow-insecure（仅回环明文）] [--trust-fingerprint <43位指纹>] [--out voice-loopback.wav] [--wav input.wav] [--loss 0.1]"
     );
 }
 
@@ -95,7 +96,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        server: server.ok_or("缺少 --server HOST:PORT")?,
+        server: server.ok_or("缺少 --server HOST[:PORT]")?,
         out,
         wav,
         loss,

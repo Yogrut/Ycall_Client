@@ -32,6 +32,12 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Repository public default for the TLS control/files TCP port. It is applied
+/// only when an address omits a port; explicit ports (including 443) are kept.
+/// This default is published and must be replaced by deployments.
+pub const DEFAULT_CONTROL_PORT: u16 = 21847;
+
 pub struct Options {
     pub(crate) address: String,
     pub(crate) nickname: String,
@@ -190,7 +196,7 @@ fn edit(state: &Mutex<Status>, action: impl FnOnce(&mut Status)) {
 pub fn origin(address: &str) -> Result<String, String> {
     let raw = address.trim();
     if raw.is_empty() {
-        return Err("请输入服务器地址（host:port 或 https://host:port）".into());
+        return Err("请输入服务器地址（host、host:port 或 https://host:port）".into());
     }
     // Missing scheme defaults to https; old http:// addresses remain http and
     // are never auto-upgraded. ws/wss are accepted as aliases for http/https.
@@ -200,13 +206,13 @@ pub fn origin(address: &str) -> Result<String, String> {
         format!("https://{raw}")
     };
     let mut url = url::Url::parse(&candidate)
-        .map_err(|_| "请输入完整服务器地址（host:port 或 https://host:port）")?;
+        .map_err(|_| "请输入完整服务器地址（host、host:port 或 https://host:port）")?;
     let normalized_scheme = match url.scheme() {
         "http" | "ws" => "http",
         "https" | "wss" => "https",
         _ => {
             return Err(
-                "只支持 https/wss（或 host:port）；http/ws 需显式使用 --allow-insecure 且仅限回环"
+                "只支持 https/wss（或 host、host:port）；http/ws 需显式使用 --allow-insecure 且仅限回环"
                     .into(),
             );
         }
@@ -218,11 +224,45 @@ pub fn origin(address: &str) -> Result<String, String> {
         || url.fragment().is_some()
         || url.path() != "/"
     {
-        return Err("请输入不含路径和账户的服务器地址（host:port 或 https://host:port）".into());
+        return Err(
+            "请输入不含路径和账户的服务器地址（host、host:port 或 https://host:port）".into(),
+        );
     }
     url.set_scheme(normalized_scheme)
         .map_err(|_| "服务器地址协议无效".to_string())?;
+    if !has_explicit_port(raw) {
+        url.set_port(Some(DEFAULT_CONTROL_PORT))
+            .map_err(|_| "服务器地址协议无效".to_string())?;
+    }
     Ok(url.origin().ascii_serialization())
+}
+
+/// Whether the raw address already contains an explicit port. `Url::port()`
+/// cannot distinguish "omitted" from an explicit scheme-default port (such as
+/// `:443`), so this must be decided from the original authority.
+fn has_explicit_port(raw: &str) -> bool {
+    let authority = raw
+        .split_once("://")
+        .map_or(raw, |(_, authority)| authority);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest
+            .split_once(']')
+            .is_some_and(|(_, after)| after.starts_with(':'));
+    }
+    authority
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn control_endpoint(origin: &str) -> Result<String, String> {
+    if let Some(rest) = origin.strip_prefix("https://") {
+        Ok(format!("wss://{rest}/api/ycall/ws"))
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        Ok(format!("ws://{rest}/api/ycall/ws"))
+    } else {
+        Err("服务器地址协议无效".into())
+    }
 }
 
 pub fn is_loopback_origin(value: &str) -> bool {
@@ -688,13 +728,7 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
     let reconnecting = ctx.reconnecting;
 
     let insecure = address.starts_with("http://");
-    let endpoint = if let Some(rest) = address.strip_prefix("https://") {
-        format!("wss://{rest}/api/ycall/ws")
-    } else if let Some(rest) = address.strip_prefix("http://") {
-        format!("ws://{rest}/api/ycall/ws")
-    } else {
-        return Err(RunError::terminal("服务器地址协议无效"));
-    };
+    let endpoint = control_endpoint(address).map_err(RunError::terminal)?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(150000))
         .max_frame_size(Some(150000));
@@ -1573,6 +1607,72 @@ mod tests {
         "a".repeat(43)
     }
 
+    fn temp_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn default_control_port_is_uncommon_and_not_retired() {
+        const RETIRED_DEFAULTS: [u16; 2] = [443, 3040];
+        assert_eq!(DEFAULT_CONTROL_PORT, 21847);
+        assert!(!RETIRED_DEFAULTS.contains(&DEFAULT_CONTROL_PORT));
+    }
+
+    #[test]
+    fn origin_and_endpoint_use_default_control_port_only_when_port_is_omitted() {
+        let port = temp_port();
+        let default_origin = format!("https://voice.example:{DEFAULT_CONTROL_PORT}");
+        assert_eq!(origin("voice.example").unwrap(), default_origin);
+        assert_eq!(
+            control_endpoint(&default_origin).unwrap(),
+            format!("wss://voice.example:{DEFAULT_CONTROL_PORT}/api/ycall/ws")
+        );
+        assert_eq!(
+            origin("127.0.0.1").unwrap(),
+            format!("https://127.0.0.1:{DEFAULT_CONTROL_PORT}")
+        );
+        assert_eq!(origin("wss://voice.example").unwrap(), default_origin);
+
+        let explicit = format!("https://voice.example:{port}");
+        assert_eq!(origin(&format!("voice.example:{port}")).unwrap(), explicit);
+        assert_eq!(
+            control_endpoint(&explicit).unwrap(),
+            format!("wss://voice.example:{port}/api/ycall/ws")
+        );
+        let explicit_ip = format!("https://127.0.0.1:{port}");
+        assert_eq!(origin(&format!("127.0.0.1:{port}")).unwrap(), explicit_ip);
+        assert_eq!(
+            control_endpoint(&explicit_ip).unwrap(),
+            format!("wss://127.0.0.1:{port}/api/ycall/ws")
+        );
+
+        // An explicit scheme-default port is preserved as port 443 by omission
+        // from the canonical origin; it must not be replaced by 21847.
+        assert_eq!(
+            origin("voice.example:443").unwrap(),
+            "https://voice.example"
+        );
+        assert_eq!(
+            origin("https://voice.example:443").unwrap(),
+            "https://voice.example"
+        );
+        let explicit_443 = control_endpoint("https://voice.example").unwrap();
+        assert_eq!(explicit_443, "wss://voice.example/api/ycall/ws");
+        assert!(!explicit_443.contains(&DEFAULT_CONTROL_PORT.to_string()));
+
+        assert_eq!(
+            origin("http://127.0.0.1").unwrap(),
+            format!("http://127.0.0.1:{DEFAULT_CONTROL_PORT}")
+        );
+        assert!(is_loopback_origin(&format!(
+            "http://127.0.0.1:{DEFAULT_CONTROL_PORT}"
+        )));
+    }
+
     fn valid_snapshot() -> Value {
         json!({
             "access": {"admin": true, "server": ["Speak"], "channels": []},
@@ -1754,13 +1854,14 @@ mod tests {
 
     #[test]
     fn voice_endpoint_event_parses_all_fields_for_both_protocol_values() {
+        let address = format!("127.0.0.1:{}", temp_port());
         for protocol in [1u8, 2u8] {
             let endpoint: VoiceEndpoint = serde_json::from_value(json!({
                 "type": "voice_endpoint",
                 "request": "7",
                 "voice": "d93821eb-6aa4-4219-acdc-c51ddea79a85",
                 "protocol": protocol,
-                "address": "127.0.0.1:30500",
+                "address": address,
                 "server_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 "max_datagram": 1200,
                 "max_opus": 960
@@ -1768,7 +1869,7 @@ mod tests {
             .unwrap();
             assert_eq!(endpoint.request, "7");
             assert_eq!(endpoint.protocol, protocol);
-            assert_eq!(endpoint.address, "127.0.0.1:30500");
+            assert_eq!(endpoint.address, address);
             assert_eq!(endpoint.max_datagram, 1200);
             assert_eq!(endpoint.max_opus, 960);
         }
@@ -1794,9 +1895,8 @@ mod tests {
 
     #[test]
     fn server_address_is_scrubbed_from_error_text() {
-        let address = "http://voice.example.test:3040";
-        let message =
-            format!("无法连接 {address} (ws://voice.example.test:3040/api/ycall/ws): refused");
+        let address = "http://voice.example.test";
+        let message = format!("无法连接 {address} (ws://voice.example.test/api/ycall/ws): refused");
         let scrubbed = scrub_server_address(address, &message);
         assert!(!scrubbed.contains("voice.example.test"));
         assert!(scrubbed.contains("<server>"));
@@ -1807,7 +1907,7 @@ mod tests {
     fn resume_channel_tracks_confirmed_join_and_clears_pending_on_snapshot() {
         let mut resume = ResumeChannel::default();
         let options = Options {
-            address: "http://127.0.0.1:3040".into(),
+            address: "http://127.0.0.1".into(),
             nickname: "me".into(),
             password: String::new(),
             channel_password: "pw".into(),

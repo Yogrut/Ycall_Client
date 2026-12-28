@@ -2,7 +2,7 @@
 //! `feat/tls-server` server and runs the real audio path there and back.
 //!
 //!   cargo run --release -p ycall-voice --example call -- \
-//!     --server https://127.0.0.1:3040 --channel 语音 --nickname alice
+//!     --server voice.example --channel 语音 --nickname alice
 //!
 //! Optional: `--data-dir DIR` (default `%LOCALAPPDATA%\Ycall\Desktop`),
 //! `--seconds N` (run N seconds after Live, then stop; default: until Ctrl+C).
@@ -12,7 +12,8 @@
 //! explicit `y`; auto reconnect never accepts changes. `--trust-fingerprint
 //! <43>` presets first use, `--reset-pin <uuid>` explicitly forgets a UUID's
 //! pins. HTTP/WS needs `--allow-insecure` and is accepted only for loopback.
-//! `--server` accepts host:port (default https) or an explicit https/wss URL.
+//! `--server` accepts a hostname/IP with an optional port (default https, and
+//! the client's default control port when omitted) or an explicit https/wss URL.
 //!
 //! 5b options: `--list-devices`, `--input-device NAME`, `--output-device NAME`,
 //! `--ptt` (hold SPACE to talk), `--no-vad`, `--vad-threshold N`,
@@ -417,7 +418,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "用法: call --server HOST:PORT --channel <语音频道 id 或名称> --nickname <昵称>\n\
+                    "用法: call --server HOST[:PORT] --channel <语音频道 id 或名称> --nickname <昵称>\n\
+                     \x20      地址支持域名/IP、域名:端口、IP:端口；省略端口时使用默认控制端口；默认 https\n\
                      \x20      [--data-dir DIR] [--seconds N]\n\
                      \x20      [--trust-fingerprint <43 位 SPKI SHA-256 指纹>] [--reset-pin <服务器 UUID>]\n\
                      \x20      [--confirm-new-servers（严格模式：首次连接也询问确认）]\n\

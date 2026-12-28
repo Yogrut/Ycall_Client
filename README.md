@@ -10,8 +10,9 @@ Windows 桌面客户端，**Rust + GPUI**（`gpui-kit 0.9.1`）。界面与逻�
 - **指纹或 UUID 变化**：无论默认/严格模式或是否带 `--trust-fingerprint`，都显示醒目警告并**完整**列出旧/新指纹（UUID 变化也列出旧/新 UUID），必须输入 `y`/`yes` 明确确认；拒绝、超时或 Auth 前失败都不发送登录信息、不修改 pin。接受后，在有效 Welcome 之后更新记录：同 UUID 用新指纹替换旧指纹；UUID 变化把 origin 改指新 UUID 并写入新指纹，旧 UUID 的证书记录保留（由 `--reset-pin` 清理）；始终先写证书 pin、后更新 origin。变更接受路径仍为两阶段：探测连接**不带 pin、只取证书和 Challenge、不发送 Auth、取到后立即关闭** → 用户确认 → 正式连接以刚确认的身份作为内存预置 pin。没有确认回调时变更一律拒绝（fail closed），不静默接受。
 - **自动重连遇变化**：自动重连遇到指纹或 UUID 变化立即终止，绝不自动接受、不弹确认、不修改任何记录；`Connection::subscribe()` 发出 `ConnectionEvent::ServerIdentityChanged`（含变化类型、旧/新 UUID、完整旧/新指纹，不含地址/端口）；当前界面尚未消费该事件。手动重新连接可走醒目的变更警告确认。
 - **存储**：`server-pins.json`、`server-certs.json`、`settings.json`、`identity.dpapi` 的格式与字节语义不变；普通首次成功连接只在 `server-pins.json` 新增该 HTTPS origin 条目，新文件仅 `server-certs.json`（UUID→SPKI 列表；≤64 KiB、≤100 UUID；临时文件 + fsync + 原子替换；损坏/超限 fail closed 并保留原文件）。普通重连/未变化连接的 pin 文件保持字节不变。
-- **地址**：书签/`--server` 接受 `host:port`（默认 https）、`https://`、`wss://`（规范化为 https）；`http/ws` 仅在显式 `--allow-insecure` 且回环时允许，非回环一律拒绝并警告；旧 `http://` 书签不自动升级、不复用旧 HTTP pin。日志/输出不打印服务器地址、PEM、token；只显示服务器 UUID 与完整指纹。
-- 控制台联调入口：`cargo run -p ycall-voice --example call -- --server HOST:PORT --channel lobby --nickname alice`（可选 `--confirm-new-servers`、`--trust-fingerprint`、`--reset-pin`、`--allow-insecure`、`--no-fec` 等）。`cloud-call.ps1` 已同步：`host:port` 输入、默认 https、`-ConfirmNewServers`/`-NoFec`/`-AllowInsecure`/`-TrustFingerprint`/`-ResetPin`，不再打印服务器地址或无默认端口。
+- **地址与默认端口**：默认控制端口为 **21847**（仓库公开默认；部署必须换成自己选择的非常用端口）。书签/`--server` 支持域名/IP、域名:端口、IP:端口及 `https://`/`wss://`；省略端口时使用 21847，显式端口（包括 `:443`）原样保留，不再默认走 443；默认协议为 https，`http/ws` 仅在显式 `--allow-insecure` 且回环时允许，非回环一律拒绝并警告；旧 `http://` 书签不自动升级、不复用旧 HTTP pin。**无端口的旧书签会从 443 转到 21847；旧的 `https://host` pin 记录不会自动沿用，首次连接按当前 TOFU 策略静默记住**（需要人工确认时使用 `--confirm-new-servers`）。日志/输出不打印服务器地址、PEM、token；只显示服务器 UUID 与完整指纹。
+- **默认端口公开**：服务端仓库公开默认同样是控制/文件 TCP 21847、语音 UDP 27613、仅回环健康检查 TCP 29158（健康默认不监听）；这些默认值公开且只用于本机/示例，实际部署必须全部换成自己选择的非常用端口。
+- 控制台联调入口：`cargo run -p ycall-voice --example call -- --server HOST[:PORT] --channel lobby --nickname alice`（省略端口使用默认控制端口；可选 `--confirm-new-servers`、`--trust-fingerprint`、`--reset-pin`、`--allow-insecure`、`--no-fec` 等）。`cloud-call.ps1` 已同步：支持域名/IP 与可选端口、默认 https、`-ConfirmNewServers`/`-NoFec`/`-AllowInsecure`/`-TrustFingerprint`/`-ResetPin`，不显示具体端口号与服务器地址。
 - 未做（按范围）：HTTP 文件客户端、独立文件端口、GPUI 首次信任界面、双 pin 轮换、Challenge 签名。`ycall-client` 的 GPUI 尚未接入变更确认回调与自动重连事件；默认首次连接按 TOFU 静默记住，严格模式或变更需要后续 UI 提供确认回调。
 
 ## 结构
@@ -79,14 +80,14 @@ cargo test -p ycall-voice --test call -- --ignored --nocapture
 - `ycall_voice::JitterBuffer`：按说话人的抖动缓冲。seq 按 u16 回绕比较；epoch 切换或到达间隔 >500 ms / ts 跳变 >1 s 时视为新的说话段并重新同步（该样本不计入抖动估计）；目标延迟 `clamp(base + 2·EWMA抖动, min, max)`，默认 60 ms、最大 200 ms；缺帧时下一包带 LBRR 就用 `decode_fec`，否则 `decode(None)` PLC；连续丢包超过 5 帧输出 `Silence` 并等待重同步；缓冲上限 500 ms；播放锚点取最近 100 个包 `arrival − seq×20 ms` 的最小值（跟随时钟漂移）。
 - `ycall_voice::Mixer`：按 slot 管理多个说话人（每人独立 VoiceDecoder + JitterBuffer），每 20 ms 输出 i32 累加、限幅到 i16 的混音 PCM；未知 slot 先缓存最多 8 帧，`set_slots`（来自 Snapshot.members）后灌入；说话人 5 秒无包回收；epoch 变化时重建该 slot 的解码器。
 
-文件回环示例（先自行启动一个带语音频道的 `feat/voice-v2` 服务端，默认地址 `http://127.0.0.1:3040`）：
+文件回环示例（先自行启动一个带语音频道的 `feat/tls-server` 服务端；下面用 `HOST[:PORT]`，省略端口时使用默认控制端口）：
 
 ```powershell
-cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --out voice-loopback.wav
+cargo run -p ycall-voice --example loopback -- --server HOST[:PORT] --out voice-loopback.wav
 # 也可以读 48 kHz 单声道 16-bit PCM WAV：
-cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --wav input.wav --out voice-loopback.wav
+cargo run -p ycall-voice --example loopback -- --server HOST[:PORT] --wav input.wav --out voice-loopback.wav
 # 模拟 10% 下行丢包（开 FEC，并同时报告无 FEC 基准的 SNR 与编码码率）：
-cargo run -p ycall-voice --example loopback -- --server http://127.0.0.1:3040 --loss 0.1 --out voice-loopback.wav
+cargo run -p ycall-voice --example loopback -- --server HOST[:PORT] --loss 0.1 --out voice-loopback.wav
 ```
 
 示例会合成 8 秒测试信号（扫频 + 低幅噪声 + 1 秒静音），编码后由客户端 A 发给真实服务端、客户端 B 接收后经 `Mixer`（抖动缓冲 + 混音 + 解码）写出 WAV，然后报告发出/收到帧数、平均/最大包长、平均码率、下行单包总开销（56 字节 + Opus 载荷）、解码统计（Frame/FEC/PLC/Silence）、对齐后 SNR 和静音段包长。`--loss` 在接收侧用固定种子随机丢帧模拟下行丢包，并并排给出「抖动+FEC」和「无 FEC」两条路径的 SNR 与编码平均码率。
@@ -158,7 +159,7 @@ cargo run --release -p ycall-audio --example echo -- --play capture48k.wav
 示例（Windows 真机，**请戴耳机**）：
 
 ```powershell
-cargo run --release -p ycall-voice --example call -- --server http://127.0.0.1:3040 --channel 大厅 --nickname alice
+cargo run --release -p ycall-voice --example call -- --server voice.example --channel 大厅 --nickname alice
 # 可选 --data-dir DIR（默认 %LOCALAPPDATA%\Ycall\Desktop）、--seconds N（Live 后跑 N 秒自动退出）；Ctrl+C 干净停止
 ```
 

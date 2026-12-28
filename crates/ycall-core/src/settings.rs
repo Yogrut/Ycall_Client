@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn bookmark_roundtrip_keeps_the_existing_json_fields() {
-        let text = r#"{"id":"id1","name":"N","address":"http://127.0.0.1:3040","nickname":"nick","default_channel":"c","credentials":"","unknown":1}"#;
+        let text = r#"{"id":"id1","name":"N","address":"http://127.0.0.1","nickname":"nick","default_channel":"c","credentials":"","unknown":1}"#;
         let bookmark: Bookmark = serde_json::from_str(text).unwrap();
         assert_eq!(bookmark.name, "N");
         let value = serde_json::to_value(&bookmark).unwrap();
@@ -227,7 +227,7 @@ mod tests {
             Bookmark {
                 id: "new".into(),
                 name: "New".into(),
-                address: "http://127.0.0.1:3040".into(),
+                address: "http://127.0.0.1".into(),
                 nickname: "me".into(),
                 default_channel: String::new(),
                 credentials: String::new(),
