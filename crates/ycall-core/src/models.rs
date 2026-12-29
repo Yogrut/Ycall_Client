@@ -20,6 +20,31 @@ pub struct Access {
     pub channels: Vec<ChannelAccess>,
 }
 
+impl Access {
+    /// Server-scoped capability check matching the server's effective access
+    /// model (administrators always pass).
+    pub fn can_server(&self, capability: &str) -> bool {
+        self.admin || self.server.iter().any(|granted| granted == capability)
+    }
+
+    /// Channel-scoped check matching `AccessState::can`: the channel must be
+    /// visible (`view_channel`) and grant the requested capability.
+    pub fn can_channel(&self, channel: &str, capability: &str) -> bool {
+        self.admin
+            || self.channels.iter().any(|access| {
+                access.channel == channel
+                    && access
+                        .capabilities
+                        .iter()
+                        .any(|granted| granted == "view_channel")
+                    && access
+                        .capabilities
+                        .iter()
+                        .any(|granted| granted == capability)
+            })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ChannelAccess {
     #[serde(default)]
@@ -80,6 +105,8 @@ pub struct Permissions {
     #[serde(default)]
     pub text: bool,
     #[serde(default)]
+    pub attach_files: bool,
+    #[serde(default)]
     pub upload: bool,
     #[serde(default)]
     pub download: bool,
@@ -96,6 +123,7 @@ impl Default for Permissions {
         Self {
             speak: true,
             text: false,
+            attach_files: false,
             upload: false,
             download: false,
             delete_files: false,
@@ -112,6 +140,10 @@ pub struct TextMessage {
     #[serde(default)]
     pub channel: String,
     pub text: String,
+    #[serde(default)]
+    pub seq: Option<i64>,
+    #[serde(default)]
+    pub created_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

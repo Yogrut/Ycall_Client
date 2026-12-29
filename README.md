@@ -15,6 +15,56 @@ Windows 桌面客户端，**Rust + GPUI**（`gpui-kit 0.9.1`）。界面与逻�
 - 控制台联调入口：`cargo run -p ycall-voice --example call -- --server HOST[:PORT] --channel lobby --nickname alice`（省略端口使用默认控制端口；可选 `--confirm-new-servers`、`--trust-fingerprint`、`--reset-pin`、`--allow-insecure`、`--no-fec` 等）。`cloud-call.ps1` 已同步：支持域名/IP 与可选端口、默认 https、`-ConfirmNewServers`/`-NoFec`/`-AllowInsecure`/`-TrustFingerprint`/`-ResetPin`，不显示具体端口号与服务器地址。
 - 未做（按范围）：HTTP 文件客户端、独立文件端口、GPUI 首次信任界面、双 pin 轮换、Challenge 签名。`ycall-client` 的 GPUI 尚未接入变更确认回调与自动重连事件；默认首次连接按 TOFU 静默记住，严格模式或变更需要后续 UI 提供确认回调。
 
+## 客户端聊天与附件（feat/client-chat，2026-12-29）
+
+- **范围**：在 `ycall-core` 增加聊天历史、实时消息合并、聊天附件上传/发布/下载/缩略图/预览能力，并在 `call` 示例加入 `chat` 子命令用于手工冒烟。**未修改**服务端、既有语音/Noise 协议、GPUI 界面、频道文件区与既有数据文件格式；不带 `chat` 的旧语音调用参数与行为保持兼容。旧 Web 前端/服务端对聊天的展示不在本次范围，客户端只按服务端 Challenge 的 `chat_history` 能力协商。
+- **公开 API**：`Connection::chat()` / `chat_with_options(ChatOptions)` 返回 `ChatHandle`；`ChatHandle` 提供 `snapshot`、`wait_loaded`、`load_older`、`refresh`、`send_channel_text`、`send_server_text`、`attachment_limits`、`upload_attachment`、`publish_attachment`、`download_attachment`、`fetch_thumbnail`、`fetch_preview`、`fetch_image`。上传/下载是异步句柄（`progress()`、`cancel()`、`finish().await`），同一 `Connection` 不会另开控制 WebSocket。`ChatOptions` 可配置每页条数（默认 50，最大 100）和重连补齐页预算（默认 20）。
+- **会话令牌仅内存**：只接受 Welcome 中合法的 `session` 字段，保存在 `Zeroizing<String>` / 内存会话槽中；不写入 `Status`、日志、`server-pins.json`、`server-certs.json`、`settings.json` 或 `identity.dpapi`。断开、重连和切换世代时清除；HTTP 请求只在内存中临时读取，不跟随重定向、不发 `Origin`。
+- **附件 HTTP**：附件请求复用现有 SPKI 证书 pin 校验（TLS 1.3，无系统根回退，仅使用 `server-certs.json` 的固定证书）；上传前先 `GET` 限额预检，超限在本地拒绝并提示“请上传到频道文件”（不发起 PUT）；上传流式进行并报告进度；下载先请求 ticket，再使用无 Bearer 的一次性路径，临时文件写入同目录并原子改名；目标已存在默认拒绝，`DownloadTarget::overwrite` 才能覆盖。缩略图响应上限 **8 MiB**、预览响应上限 **16 MiB**，超限直接报错。取消上传/下载、断线、切频道会取消对应 HTTP 任务。
+- **历史与实时合并**：服务端消息按 `(created_at, seq)` 排序、按 `seq` 去重；缺少 `seq` 的旧服务端实时消息按本地到达顺序插入；历史页、实时事件和翻页结果统一升序合并。频道时间线按当前频道隔离；服务器广播使用独立时间线。
+- **重连补齐**：断线时固定上次已知的锚点 `seq` 集合，重连后从最新页起向前补齐，直到命中旧锚点；最多 **20 页 × 100 条**。若在预算内没有命中旧锚点，则重置为已补齐的最新窗口并置 `catch_up_truncated=true`，**不会把缺口伪装成完整历史**；补齐失败保留旧时间线/锚点和 `gap_warning`，等待重试或用户翻页。
+- **旧服务端降级**：Challenge 缺失 `chat_history` 或为 `false` 时，客户端不发送 `history` 请求；`ChatSnapshot.chat_history=false`、`degraded_reason` 给出说明，能力标记 `history=false`/`attach_files=false`。实时频道文字、服务器广播和发送仍可用（事件缺少 `seq`/`created_at` 也可显示）；**所有附件入口整体禁用**，统一返回 `AttachmentsUnsupported`，界面提示“此服务器版本过旧，不支持附件”，不会尝试 v16 附件接口。
+- **磁盘与内存**：客户端不持久化聊天消息、附件或会话令牌，历史/实时窗口仅在内存中；现有数据文件格式不变。本轮**不设客户端内存硬上限**（重连窗口与历史翻页仅受页预算约束），后续由 GPUI 虚拟列表/窗口化接入时再评估；单条消息与单页大小仍受服务端协议约束。
+- **GPUI 现状**：本轮只完成 `ycall-core` 与 `call chat`，GPUI 尚未接入聊天/附件界面与虚拟列表；旧 `call` 语音路径不变。
+
+### `call chat` 手工冒烟命令
+
+仅面向**开放准入的测试服务器**；本轮不提供密码/频道密码命令行参数（服务端 Challenge 要求密码时会按既有的“请输入连接密码”失败）。所有命令都会复用所选数据目录中的身份与 pin；`--json` 输出到 stdout，信任提示/进度/错误输出到 stderr。
+
+```powershell
+# 子命令与通用选项（需要 Windows 音频依赖已构建；本子命令不打开音频设备）
+cargo run -p ycall-voice --example call -- chat --help
+
+# 通用参数示例（HOST:PORT 用测试服务器真实回环地址；不要写入报告/仓库）
+$common = @('--server', '127.0.0.1:<PORT>', '--nickname', 'alice', '--data-dir', '.\smoke-data')
+
+cargo run -p ycall-voice --example call -- chat limits @common --json
+cargo run -p ycall-voice --example call -- chat send   @common --scope channel --text "hello" --json
+cargo run -p ycall-voice --example call -- chat send   @common --scope server  --text "broadcast" --json
+cargo run -p ycall-voice --example call -- chat history @common --scope channel --limit 50 --pages 2 --json
+cargo run -p ycall-voice --example call -- chat watch  @common --scope both --seconds 5 --json
+cargo run -p ycall-voice --example call -- chat upload @common --file .\synthetic.png --name synthetic.png --json
+cargo run -p ycall-voice --example call -- chat publish @common --id <ATTACHMENT_ID> --caption "caption" --json
+cargo run -p ycall-voice --example call -- chat download @common --id <ATTACHMENT_ID> --output .\out.png --json
+cargo run -p ycall-voice --example call -- chat thumbnail @common --id <ATTACHMENT_ID> --output .\thumb.bin --json
+cargo run -p ycall-voice --example call -- chat preview   @common --id <ATTACHMENT_ID> --output .\preview.bin --json
+
+# 首次连接若不想自动记住临时服务器证书，可加 --confirm-new-servers；
+# 临时回环明文测试可加 --allow-insecure（仅回环）。测试结束请停止临时服务端并删除临时数据/样本。
+```
+
+`identity` 子命令只打印本机 UID/公钥（用于临时服务端 `init-admin`），不包含私钥。`watch` 的 `--json` 为逐行 NDJSON；`history` 到达 `--pages` 上限或没有更旧页时停止。`upload` 只上传不发布，`publish` 才产生可见的聊天消息。
+
+聊天回归命令（不需要真实服务端的 mock 测试默认运行；真实临时服务端联调默认 `#[ignore]`，需要 v17 `ycall-server`）：
+
+```powershell
+cargo test -p ycall-core --lib --test chat_mock --offline
+$env:YCALL_SERVER_BIN = "D:\path\to\Ycall_Server\target\debug\ycall-server.exe"
+cargo test -p ycall-core --test chat_interop --offline -- --ignored --nocapture --test-threads=1
+```
+
+`chat_mock` 覆盖旧服务端 `chat_history` 缺失/显式 `false` 降级、历史权限拒绝映射、附件权限与令牌不落盘；`chat_interop` 用临时数据库/随机回环端口/合成身份覆盖发送与历史字段、分页与字节预算、重连补齐、权限/限流/损坏图片、附件限额与下载校验。测试产生的日志与样本均只在临时目录，不提交仓库，也不连接真实部署服务器。
+
 ## 结构
 
 | 文件 | 职责 |
@@ -52,6 +102,7 @@ cargo run --release -- D:\path\to\data
 ## 当前状态
 
 - 已实现：书签增删与保存、连接/断开、频道列表与文字消息、连接状态展示、设备身份加载。
+- 新增（feat/client-chat）：`ycall-core` 聊天/历史/附件能力与 `call chat` 冒烟入口；GPUI 尚未接入聊天/附件界面，旧 Web 状态不变。
 - 未实现：原生 UDP 语音与音频设备（控制通道准入不代表音频就绪）、文件与图片、身份/书签跨设备同步、好友与跨 ID 聊天。
 
 ## 语音传输集成测试

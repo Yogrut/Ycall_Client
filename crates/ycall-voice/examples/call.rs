@@ -33,6 +33,10 @@
 //! observes the Connection's `voice_endpoint` event → Noise handshake →
 //! `controls{send:true,receive:true}` → `AudioIo` capture/playback + ticker.
 //! No GPUI involved.
+//!
+//! Chat smoke CLI (Windows): `call chat <identity|limits|send|history|watch|
+//! upload|publish|thumbnail|preview|download> [...]`. Run `call chat --help`
+//! for the full option list; voice options and behaviour are unchanged.
 
 #[cfg(not(windows))]
 fn main() {
@@ -41,6 +45,10 @@ fn main() {
          无声卡环境可用 FakeAudio 集成测试：cargo test -p ycall-voice --test call -- --ignored"
     );
 }
+
+#[cfg(windows)]
+#[path = "call/chat.rs"]
+mod chat;
 
 #[cfg(windows)]
 fn main() {
@@ -52,12 +60,17 @@ fn main() {
 
 #[cfg(windows)]
 fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|error| format!("无法创建 tokio 运行时：{error}"))?;
-    runtime.block_on(run_async())
+    if args.first().map(String::as_str) == Some("chat") {
+        runtime.block_on(chat::run(&args[1..]))
+    } else {
+        runtime.block_on(run_async())
+    }
 }
 
 #[cfg(windows)]

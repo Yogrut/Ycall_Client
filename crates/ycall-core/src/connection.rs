@@ -1,6 +1,7 @@
 //! Owns one Server control session, separate from the not-yet-implemented native
 //! media transport. One async I/O thread owns the socket; UI only queues bounded
 //! commands and reads a versioned projection. No Server/ID business code is linked.
+use crate::chat::{ChatHandle, ChatNotice, ChatOptions, ChatRuntime, ChatWsCommand};
 use crate::command::Command;
 use crate::identity::Identity;
 use crate::models::{Snapshot, TextMessage, VoiceEndpoint};
@@ -14,7 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -122,6 +123,9 @@ pub struct Status {
     pub chat_reply: Option<(u64, bool)>,
     pub server_id: String,
     pub voice_endpoint: Option<VoiceEndpoint>,
+    /// Server advertises durable history and live `seq`/`created_at` fields.
+    /// False on pre-v17 servers (chat degrades to live-only messages).
+    pub chat_history: bool,
     /// 0 before the first Welcome; increments on every successful control
     /// authentication, including reconnects.
     pub generation: u64,
@@ -155,6 +159,7 @@ impl Default for Status {
             chat_reply: None,
             server_id: String::new(),
             voice_endpoint: None,
+            chat_history: false,
             generation: 0,
             reconnect: None,
         }
@@ -187,6 +192,7 @@ pub struct Connection {
     cancel: CancellationToken,
     commands: mpsc::Sender<Value>,
     events: broadcast::Sender<ConnectionEvent>,
+    chat: Arc<ChatRuntime>,
 }
 fn edit(state: &Mutex<Status>, action: impl FnOnce(&mut Status)) {
     let mut status = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -709,6 +715,8 @@ struct Attempt<'a> {
     resume: &'a mut ResumeChannel,
     policy: &'a ReconnectPolicy,
     events: &'a broadcast::Sender<ConnectionEvent>,
+    chat: &'a Arc<ChatRuntime>,
+    ws_commands: &'a mut mpsc::UnboundedReceiver<ChatWsCommand>,
     reconnecting: bool,
     budget: Option<Duration>,
 }
@@ -726,6 +734,8 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
     let resume = &mut *ctx.resume;
     let policy = ctx.policy;
     let reconnecting = ctx.reconnecting;
+    let chat = ctx.chat;
+    let ws_commands = &mut *ctx.ws_commands;
 
     let insecure = address.starts_with("http://");
     let endpoint = control_endpoint(address).map_err(RunError::terminal)?;
@@ -871,17 +881,18 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
         let channel_password_required = challenge["channel_password_required"]
             .as_bool()
             .ok_or_else(|| RunError::terminal("频道密码状态无效"))?;
+        let chat_history = challenge["chat_history"].as_bool() == Some(true);
+        let reconnect_supported = challenge["reconnect"].as_bool() == Some(true);
         edit(state, |status| {
             status.password_required = password_required;
             status.channel_password_required = channel_password_required;
+            status.chat_history = chat_history;
         });
         if (password_required && options.password.is_empty())
             || (channel_password_required && options.channel_password.is_empty())
         {
             return Err(RunError::terminal("请输入连接密码"));
         }
-        let reconnect_supported = challenge["reconnect"].as_bool() == Some(true);
-
         let mut tls_cert: Option<tls::CertInfo> = None;
         if insecure {
             crate::pins::pin(directory, address, &server, false).map_err(RunError::terminal)?;
@@ -1080,6 +1091,11 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
         }
         let snapshot =
             parse_snapshot(&welcome["snapshot"], &identity.uid).map_err(RunError::terminal)?;
+        let session_token = welcome
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|value| crate::chat::valid_session_token(value))
+            .map(str::to_owned);
         // New pins are only persisted after a valid Welcome. An accepted
         // change uses the explicit replacement path and writes the certificate
         // pin before rebinding the origin. Ordinary reconnect with existing
@@ -1105,9 +1121,14 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
                 notice(cert);
             }
         }
-        Ok::<(Snapshot, String, bool), RunError>((snapshot, server, send_reconnect))
+        Ok::<(Snapshot, String, bool, Option<String>), RunError>((
+            snapshot,
+            server,
+            send_reconnect,
+            session_token,
+        ))
     };
-    let (snapshot, server, takeover) = timeout(handshake_timeout, handshake)
+    let (snapshot, server, takeover, session_token) = timeout(handshake_timeout, handshake)
         .await
         .map_err(|_| RunError::timeout("身份验证超时", "身份验证超时"))??;
 
@@ -1123,20 +1144,24 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
         };
         status.snapshot = Some(snapshot.clone());
         status.uid = identity.uid.clone();
-        status.server_id = server;
+        status.server_id = server.clone();
         status.voice_endpoint = None;
         status.generation = next_generation;
         status.reconnect = None;
     });
+    ctx.chat
+        .set_connected(next_generation, session_token, server.clone());
     update_resume(resume, options, &snapshot, &identity.uid);
 
     let mut counter = 0u64;
-    let mut pending = HashSet::new();
+    let mut pending: HashMap<String, PendingKind> = HashMap::new();
+    let mut expected_join: Option<(String, String)> = None;
+    let mut chat_notified = false;
     // A reconnect takeover inherits the old session's controls/voice flags;
     // do not send the first-connect `controls{false,false}` in that case.
     if !takeover {
         counter += 1;
-        pending.insert(counter.to_string());
+        pending.insert(counter.to_string(), PendingKind::Legacy);
         send(
             &mut socket,
             json!({"type":"controls","request":counter.to_string(),"send":false,"receive":false}),
@@ -1164,7 +1189,8 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
     if let Some((id, password)) = target {
         if own.as_deref() != Some(id.as_str()) {
             counter += 1;
-            pending.insert(counter.to_string());
+            pending.insert(counter.to_string(), PendingKind::Legacy);
+            expected_join = Some((counter.to_string(), id.clone()));
             send(
                 &mut socket,
                 json!({"type":"join","request":counter.to_string(),"channel":id,"password":password}),
@@ -1174,6 +1200,11 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
         } else {
             resume.channel = Some((id, password));
         }
+    }
+    if expected_join.is_none() {
+        chat.mark_ready(next_generation);
+        chat.notify(ChatNotice::Connected);
+        chat_notified = true;
     }
 
     let ping_every = Duration::from_millis(policy.control_ping_ms.max(10));
@@ -1197,6 +1228,35 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
                 Some(json!({"type":"ping"}))
             },
             command = commands.recv() => command,
+            chat_command = ws_commands.recv() => {
+                let Some(chat_command) = chat_command else {
+                    chat.clear_session();
+                    chat.notify(ChatNotice::Disconnected);
+                    return Ok(());
+                };
+                // Commands produced for an older generation must never be
+                // replayed on a fresh session.
+                if chat_command.generation != *generation {
+                    continue;
+                }
+                if pending.len() >= 16 {
+                    chat.notify(ChatNotice::WsResponse(json!({
+                        "type": "result",
+                        "request": chat_command.id,
+                        "ok": false,
+                        "message": "服务器请求未完成，请稍后重试"
+                    })));
+                    continue;
+                }
+                let id = chat_command.id;
+                let mut command = chat_command.command;
+                command["request"] = json!(id);
+                pending.insert(id, PendingKind::Chat);
+                if let Err(error) = send(&mut socket, command).await {
+                    return Err(RunError::transport(error));
+                }
+                continue;
+            },
             event = receive(&mut socket) => {
                 let event = event.map_err(RunError::transport)?;
                 last_server_activity = Instant::now();
@@ -1212,6 +1272,22 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
                                 status.messages = Arc::default();
                             }
                         });
+                        chat.notify(ChatNotice::Snapshot);
+                        if let Some((_, target)) = expected_join.clone() {
+                            let current = state
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .channel_id()
+                                .to_owned();
+                            if current == target {
+                                chat.mark_ready(*generation);
+                                if !chat_notified {
+                                    chat.notify(ChatNotice::Connected);
+                                    chat_notified = true;
+                                }
+                                expected_join = None;
+                            }
+                        }
                     }
                     Some("text") => {
                         if let Ok(message) = serde_json::from_value::<TextMessage>(event.clone()) {
@@ -1228,6 +1304,10 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
                                 }
                             });
                         }
+                        chat.notify(ChatNotice::Event(event.clone()));
+                    }
+                    Some("server_text" | "attachment") => {
+                        chat.notify(ChatNotice::Event(event.clone()));
                     }
                     Some("end") => {
                         return Err(RunError::server_end(
@@ -1241,24 +1321,53 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
                         let id = event["request"]
                             .as_str()
                             .ok_or_else(|| RunError::terminal("请求响应无效"))?;
-                        if !pending.remove(id) {
-                            return Err(RunError::terminal("服务器响应请求标识无效"));
-                        }
+                        let kind = pending
+                            .remove(id)
+                            .ok_or_else(|| RunError::terminal("服务器响应请求标识无效"))?;
                         let ok = event["ok"] == true;
-                        edit(state, |status| {
-                            if let Some(chat_id) = awaiting_chat
-                                .filter(|number: &u64| number.to_string() == id)
+                        if kind == PendingKind::Chat {
+                            chat.notify(ChatNotice::WsResponse(event.clone()));
+                        } else {
+                            edit(state, |status| {
+                                if let Some(chat_id) = awaiting_chat
+                                    .filter(|number: &u64| number.to_string() == id)
+                                {
+                                    awaiting_chat = None;
+                                    status.chat_reply = Some((chat_id, ok));
+                                }
+                                if !ok {
+                                    status.message = event["message"]
+                                        .as_str()
+                                        .unwrap_or("操作被拒绝")
+                                        .into();
+                                }
+                            });
+                            if let Some((join_id, target)) = expected_join.clone()
+                                && join_id == id
                             {
-                                awaiting_chat = None;
-                                status.chat_reply = Some((chat_id, ok));
+                                let current = state
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .channel_id()
+                                    .to_owned();
+                                if !ok || current == target {
+                                    chat.mark_ready(*generation);
+                                    if !chat_notified {
+                                        chat.notify(ChatNotice::Connected);
+                                        chat_notified = true;
+                                    }
+                                    expected_join = None;
+                                }
                             }
-                            if !ok {
-                                status.message = event["message"]
-                                    .as_str()
-                                    .unwrap_or("操作被拒绝")
-                                    .into();
-                            }
-                        });
+                            chat.notify(ChatNotice::Snapshot);
+                        }
+                    }
+                    Some("history") => {
+                        if let Some(id) = event["request"].as_str()
+                            && pending.get(id) == Some(&PendingKind::Chat)
+                        {
+                            chat.notify(ChatNotice::WsResponse(event.clone()));
+                        }
                     }
                     Some("notice") => edit(state, |status| {
                         status.message = event["message"]
@@ -1320,7 +1429,7 @@ async fn run_once(ctx: &mut Attempt<'_>) -> Result<(), RunError> {
             awaiting_chat = Some(counter);
         }
         command["request"] = request.clone().into();
-        pending.insert(request);
+        pending.insert(request, PendingKind::Legacy);
         send(&mut socket, command)
             .await
             .map_err(RunError::transport)?;
@@ -1353,6 +1462,14 @@ fn set_reconnecting_status(
 struct WorkerShared {
     state: Arc<Mutex<Status>>,
     events: broadcast::Sender<ConnectionEvent>,
+    chat: Arc<ChatRuntime>,
+    ws_commands: mpsc::UnboundedReceiver<ChatWsCommand>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    Legacy,
+    Chat,
 }
 
 async fn supervisor(
@@ -1364,7 +1481,12 @@ async fn supervisor(
     protection: &'static dyn KeyProtection,
     policy: ReconnectPolicy,
 ) -> Result<(), String> {
-    let WorkerShared { state, events } = shared;
+    let WorkerShared {
+        state,
+        events,
+        chat,
+        mut ws_commands,
+    } = shared;
     if let Err(error) = policy.validate() {
         return Err(format!("重连参数无效：{error}"));
     }
@@ -1422,13 +1544,21 @@ async fn supervisor(
             resume: &mut resume,
             policy: &policy,
             events: &events,
+            chat: &chat,
+            ws_commands: &mut ws_commands,
             reconnecting: reconnect_started.is_some(),
             budget,
         };
         let result = tokio::select! {
-            _ = stop.cancelled() => return Ok(()),
+            _ = stop.cancelled() => {
+                chat.clear_session();
+                chat.notify(ChatNotice::Disconnected);
+                return Ok(());
+            }
             result = run_once(&mut attempt_ctx) => result,
         };
+        chat.clear_session();
+        chat.notify(ChatNotice::Disconnected);
         let connected_this_attempt = generation > before;
         match result {
             Ok(()) => return Ok(()),
@@ -1488,7 +1618,8 @@ impl Connection {
         protection: &'static dyn KeyProtection,
         policy: ReconnectPolicy,
     ) -> Result<Self, String> {
-        validated_origin(&options)?;
+        let origin = validated_origin(&options)?;
+        let insecure = origin.starts_with("http://");
         if options.nickname.trim().is_empty() || options.nickname.chars().count() > 64 {
             return Err("请输入有效昵称".into());
         }
@@ -1502,10 +1633,23 @@ impl Connection {
         let cancel = CancellationToken::new();
         let (commands, receiver) = mpsc::channel(8);
         let (events, _) = broadcast::channel(32);
+        let (ws_commands, ws_receiver) = mpsc::unbounded_channel();
+        let chat = Arc::new(ChatRuntime::new(
+            state.clone(),
+            cancel.clone(),
+            directory.clone(),
+            origin,
+            insecure,
+            ws_commands,
+        ));
         let worker_state = state.clone();
+        let connection_chat = chat.clone();
+        let worker_chat = chat.clone();
         let worker_shared = WorkerShared {
             state: state.clone(),
             events: events.clone(),
+            chat,
+            ws_commands: ws_receiver,
         };
         let stop = cancel.clone();
         thread::Builder::new()
@@ -1527,6 +1671,8 @@ impl Connection {
                     status.reconnect = None;
                     status.message = result.err().unwrap_or_else(|| "已断开服务器".into());
                 });
+                worker_chat.clear_session();
+                worker_chat.notify(ChatNotice::Disconnected);
             })
             .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -1534,7 +1680,21 @@ impl Connection {
             cancel,
             commands,
             events,
+            chat: connection_chat,
         })
+    }
+
+    /// Start (or return) the chat subsystem for this control session. The chat
+    /// runtime shares the authenticated WebSocket session and its in-memory
+    /// token; it does not open a second WebSocket.
+    pub fn chat(&self) -> ChatHandle {
+        self.chat.start(ChatOptions::recommended())
+    }
+
+    /// Like [`Self::chat`] with explicit page/catch-up options. Only the first
+    /// call configures the runtime; later calls return the existing handle.
+    pub fn chat_with_options(&self, options: ChatOptions) -> ChatHandle {
+        self.chat.start(options)
     }
 
     /// Subscribe to background connection events. Auto-reconnect identity

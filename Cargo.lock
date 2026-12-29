@@ -9032,7 +9032,13 @@ name = "ycall-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "p256",
  "rand 0.8.8",
  "rcgen",
@@ -9057,6 +9063,7 @@ dependencies = [
  "base64 0.22.1",
  "hound",
  "opus-codec",
+ "serde_json",
  "snow",
  "tokio",
  "uuid",

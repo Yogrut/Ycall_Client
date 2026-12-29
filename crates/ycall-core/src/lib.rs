@@ -1,5 +1,6 @@
 //! Ycall control core: device identity, local settings/bookmarks, server pins
 //! and the Server control session. This crate has no UI dependency.
+pub mod chat;
 mod command;
 pub mod connection;
 mod fs;
@@ -11,6 +12,13 @@ pub mod reconnect;
 pub mod settings;
 pub mod tls;
 
+pub use chat::{
+    AttachmentBytes, AttachmentInfo, AttachmentKind, AttachmentLimits, AttachmentUpload,
+    ChatCapabilities, ChatError, ChatHandle, ChatMessage, ChatOptions, ChatScope, ChatSnapshot,
+    DownloadHandle, DownloadTarget, DownloadedFile, HistoryCursor, HistoryPage, MessageKey,
+    SendReceipt, ThumbnailInfo, TimelineState, TimelineStatus, TransferPhase, UploadHandle,
+    UploadProgress, UploadSource, UploadedAttachment,
+};
 pub use command::Command;
 pub use connection::{
     Connection, ConnectionEvent, DEFAULT_CONTROL_PORT, Options, ServerIdentityChange, Status,
