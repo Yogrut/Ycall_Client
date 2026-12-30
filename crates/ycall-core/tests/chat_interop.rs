@@ -568,6 +568,7 @@ async fn chat_interop_send_history_and_attachment_download() {
     // same messages are still returned by a fresh client.
     let reader = Client::connect(&server, "reader");
     reader.wait_history(ChatScope::Channel).await;
+    reader.wait_history(ChatScope::Server).await;
     let snapshot = reader.chat.snapshot();
     assert!(
         snapshot
